@@ -114,6 +114,12 @@ def _paper_dict(paper: Paper, library: Library) -> dict:
           - ``"metadata_only"``  — terminal: no full text, but citable
                                    metadata (DOI/title/authors/year/abstract).
 
+    When a serve-safe ``%PDF`` file is on disk (not excluded and not awaiting
+    post-OCR scan identity verification), ``pdf_path`` is ALSO included so
+    multimodal callers can inspect raw equations, figures, scanned pages, or
+    ``extract_failed`` PDFs directly without breaking ``text_path`` XOR
+    ``text_status``.
+
     The ``abstract`` KEY is ALWAYS present regardless of text_status (D6) — it
     lives in the metadata, no need to fake an extract to surface it. The VALUE
     is non-empty only when an abstract exists (always for ``metadata_only``,
@@ -171,16 +177,28 @@ _TERMINAL_TEXT_STATUS = {
 _MIN_TXT_SERVE_BYTES = MIN_TXT_SERVE_BYTES
 
 
-def _attach_text_reference(rec: dict, paper: Paper, library: Library) -> None:
-    """Set exactly one of ``rec['text_path']`` / ``rec['text_status']`` per the
-    D6 serve-safety contract — the ONE honest output chokepoint (SDD §4.3/§5
-    ``_serve_full_text``).
+def _has_servable_pdf(library: Library, key: str) -> bool:
+    """True iff a non-empty file starting with ``%PDF-`` sits on disk."""
+    if not library.has_pdf(key):
+        return False
+    try:
+        with library.pdf_path(key).open("rb") as f:
+            return f.read(5) == b"%PDF-"
+    except OSError:
+        return False
 
-    Current quarantine/exclusion withholds all text, and pending OCR identity
-    verification withholds older extracts. Otherwise a record serves a
-    ``text_path`` ONLY if a real, complete extract file is on disk; otherwise
-    it gets an honest ``text_status`` (and the abstract still rides in the
-    record, D6 — never a faked extract). Priority:
+
+def _attach_text_reference(rec: dict, paper: Paper, library: Library) -> None:
+    """Set ``rec['pdf_path']`` (when a serve-safe PDF exists) and exactly one of
+    ``rec['text_path']`` / ``rec['text_status']`` per the D6 serve-safety
+    contract — the ONE honest output chokepoint (SDD §4.3/§5 ``_serve_full_text``).
+
+    Current quarantine/exclusion withholds all text/PDF paths, and pending OCR
+    identity verification withholds both older extracts and unverified scan PDFs.
+    Otherwise a record serves ``pdf_path`` when a valid ``%PDF`` sits on disk,
+    and serves ``text_path`` ONLY if a real, complete extract file is on disk;
+    otherwise it gets an honest ``text_status`` (and the abstract still rides in
+    the record, D6 — never a faked extract). Priority:
 
       1. md on disk → ``text_path`` (md). md only exists post-gate (D3), so its
          presence already certifies a real, complete extract — disk fact beats
@@ -205,6 +223,8 @@ def _attach_text_reference(rec: dict, paper: Paper, library: Library) -> None:
     if pending_ocr_identity(current, library):
         rec["text_status"] = "pending"
         return
+    if _has_servable_pdf(library, current.key):
+        rec["pdf_path"] = str(library.pdf_path(current.key))
     if library.has_extract(paper.key, "md"):
         rec["text_path"] = str(library.md_path(paper.key))
         return
@@ -1021,11 +1041,16 @@ BibTeX rendering and \\cite validation are NOT MCP tools — run the ``papervaul
               for download/OCR. ``pending`` ≠ not-found — the paper exists and will
               be readable later; re-call to pick it up.
             * ``"extract_failed"`` — terminal: a PDF is on disk but extraction gave
-              up (retry ceiling / completeness-gate reject). No full text coming.
+              up (retry ceiling / completeness-gate reject). No full text coming
+              (read ``pdf_path`` directly if present).
             * ``"download_failed"``— terminal: every download tier missed and there's
               no abstract either (a true zero).
             * ``"metadata_only"``  — terminal: no full text, but citable metadata
               (DOI / title / authors / year / abstract) is present.
+
+        When a serve-safe source PDF is on disk, ``pdf_path`` is ALSO returned
+        alongside ``text_path`` / ``text_status`` for multimodal inspection of
+        equations, figures, scanned pages, or ``extract_failed`` PDFs.
 
           The three terminal values mean "stop polling"; only ``pending`` will
           progress. The ``abstract`` is ALWAYS in the record regardless (use it to
@@ -1165,9 +1190,11 @@ BibTeX rendering and \\cite validation are NOT MCP tools — run the ``papervaul
             ``"pending"`` (full text unavailable; external results may still
             await registration, download or OCR) OR
             one of three TERMINAL values that won't progress: ``"extract_failed"``
-            (PDF on disk, extraction gave up), ``"download_failed"`` (no source
+            (PDF on disk, extraction gave up; read ``pdf_path`` directly if
+            present), ``"download_failed"`` (no source
             found and no abstract), ``"metadata_only"`` (no full text but citable
-            metadata). External records use a stable source identity in ``key``
+            metadata). When a serve-safe source PDF is on disk, ``pdf_path`` is
+            also included alongside ``text_path`` / ``text_status``. External records use a stable source identity in ``key``
             and include ``source_identities`` provenance before a catalog ID exists.
             The ``abstract`` is always present — use it both to decide
             which to read deep and to cite a ``metadata_only`` hit.

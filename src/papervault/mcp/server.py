@@ -312,7 +312,9 @@ the PAPERS themselves and DIGESTED knowledge distilled from them. Three tools:
 - get_paper(identifiers): look up ONE paper — or a LIST in one call — by citation key / DOI /
     arXiv id / fuzzy text. Returns a minimal record per identifier plus EXACTLY ONE of
     ``text_path`` (Read it for verbatim full text) or ``text_status`` (pending / metadata_only /
-    download_failed / extract_failed). READ-ONLY: a paper not in the library returns not_found.
+    download_failed / extract_failed), and ``pdf_path`` whenever a serve-safe source PDF is on
+    disk (for equations, figures, scanned pages, or ``extract_failed`` fallback). READ-ONLY: a
+    paper not in the library returns not_found.
 - query(intent): ASK the knowledge base. Pose ONE full natural-language question (what you're
     doing + what you want to know), like briefing a senior colleague. You get a cited prose
     answer (inline [paper_key] cites) + a cited_papers list + a coverage honesty signal.

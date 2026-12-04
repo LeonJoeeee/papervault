@@ -173,7 +173,7 @@ async def test_deferred_boot_yields_before_threaded_migration(server, monkeypatc
 
 # The minimal record get_paper / search_papers return (no internal fields leak).
 MIN_FIELDS = {"key", "title", "authors", "year", "venue", "abstract",
-              "doi", "arxiv_id", "citation_count", "text_path", "text_status"}
+              "doi", "arxiv_id", "citation_count", "text_path", "text_status", "pdf_path"}
 
 
 async def _call(server, name, args):
@@ -225,7 +225,32 @@ async def test_get_paper_known_key_complete(server):
     assert item["key"] == "Wei2024"
     assert item["title"] == "Cosmic ray PINN"
     assert item["text_path"].endswith("Wei2024.md")
+    assert item["pdf_path"].endswith("Wei2024.pdf")
     assert "text_status" not in item  # ready → path, not pending
+
+
+@pytest.mark.asyncio
+async def test_get_paper_extract_failed_exposes_valid_pdf_path_only(populated_lib, server):
+    """When MinerU failed (extract_failed) on a valid %PDF, pdf_path is surfaced for
+    caller-side multimodal fallback while text_path stays absent; non-%PDF files are withheld."""
+    p = populated_lib.get("Potgieter2013")
+    p.download_status = "extract_failed"
+    populated_lib.pdf_path("Potgieter2013").write_bytes(b"%PDF-1.4 scanned physics body")
+    populated_lib.save()
+
+    item = await _get_one(server, "Potgieter2013")
+    assert item["status"] == "found"
+    assert item["text_status"] == "extract_failed"
+    assert "text_path" not in item
+    assert item["pdf_path"].endswith("Potgieter2013.pdf")
+
+    # A fake HTML paywall stub disguised as .pdf (even mentioning %PDF-1.7) must NEVER be handed out.
+    populated_lib.pdf_path("Potgieter2013").write_bytes(
+        b"<!DOCTYPE html><html><p>Expected a %PDF-1.7 file</p></html>"
+    )
+    item_bad = await _get_one(server, "Potgieter2013")
+    assert item_bad["text_status"] == "extract_failed"
+    assert "pdf_path" not in item_bad
 
 
 @pytest.mark.asyncio
@@ -2142,7 +2167,10 @@ async def test_quarantined_records_are_unavailable_by_all_identifiers(
         result = await _get_one(server, identifier)
         assert result["status"] == "not_found"
         assert "text_path" not in result
-    assert "text_path" not in _paper_dict(paper, populated_lib)
+        assert "pdf_path" not in result
+    rec_ex = _paper_dict(paper, populated_lib)
+    assert "text_path" not in rec_ex
+    assert "pdf_path" not in rec_ex
 
 
 async def test_get_paper_resolves_alias_citation_key(populated_lib, server, monkeypatch):
@@ -2166,6 +2194,7 @@ async def test_pending_ocr_identity_with_old_markdown_does_not_serve_text(popula
     assert result["status"] == "found"
     assert result["text_status"] == "pending"
     assert "text_path" not in result
+    assert "pdf_path" not in result
     assert await _read(server, "library://extract/Wei2024.md") == ""
 
 

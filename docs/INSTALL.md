@@ -101,7 +101,7 @@ from its role (`<model>[@<modifier>][,<fallback>...]`). Defaults are:
 
 | Role | Default route | Override |
 | --- | --- | --- |
-| Graph extraction/merge | `glm-5.4@max,gpt-6.1-terra@high` | `PAPERVAULT_LLM_BUILD` |
+| Graph extraction/merge | `glm-5.4@max,relay-glm-5.4@max,gpt-6.1-terra@high` | `PAPERVAULT_LLM_BUILD` |
 | Query keyword extraction | `glm-5.3-flash@low,gpt-6.1-terra@low` | `PAPERVAULT_LLM_KEYWORD` |
 | Answer synthesis | `gpt-6.2-astra@xhigh` | `PAPERVAULT_LLM_SYNTH` |
 | Extract clarity/completeness gates | `glm-5.3-flash@high,gpt-6.1-terra@medium` | `PAPERVAULT_LLM_GATE` |
@@ -109,11 +109,11 @@ from its role (`<model>[@<modifier>][,<fallback>...]`). Defaults are:
 | Library search intent | `gpt-6.1-terra@high` | `PAPERVAULT_LLM_INTENT` |
 | Library judges/resolver/re-rank | `glm-5.3-flash@high,gpt-6.1-terra@medium` | `PAPERVAULT_LLM_JUDGE` |
 | Decomposition (production multiquery and eval) | `glm-5.3-flash@high,gpt-6.1-terra@high` | `PAPERVAULT_LLM_DECOMPOSE` |
-| Eval judges | `glm-5.4@max` | `PAPERVAULT_LLM_EVAL_JUDGE` |
+| Eval judges | `glm-5.4@max,relay-glm-5.4@max` | `PAPERVAULT_LLM_EVAL_JUDGE` |
 
 Modifiers are validated per family against the transparent LLM Gateway
 catalog (after stripping an optional `openai/` prefix):
-- `glm-5.4*` (always-on thinking): bare or `@low`, `@medium`, `@high`, `@max`
+- `glm-5.4*`, `relay-glm-5.4*` (always-on thinking): bare or `@low`, `@medium`, `@high`, `@max`
   (`@none`, `@nothinking`, `@thinking`, and `@xhigh` raise `ValueError`).
 - Other `glm-*`, `relay-glm-*` (always-on thinking): bare or `@low`, `@high`, `@max`
   (`@none`, `@nothinking`, `@thinking`, `@medium`, and `@xhigh` raise `ValueError`).
@@ -129,8 +129,9 @@ catalog (after stripping an optional `openai/` prefix):
 - Other OpenAI-compatible model IDs (e.g. `PAPERVAULT_LLM_JUDGE=gpt-4.1-mini`):
   bare, `@none..@max`, `@thinking`, or `@nothinking`.
 
-Multi-target routes follow the two-tier official GLM subscription →
-Codex subscription hierarchy and fail over immediately from a throttled,
+Multi-target routes drain official GLM subscription first — stepping through
+same-model `relay-glm-5.4` before Codex on `build` (three-tier) and directly to
+Codex on `glm-5.3-flash` roles (two-tier) — and fail over immediately from a throttled,
 timed-out, transport-failed, quota-exhausted, or OAuth-expired non-final target:
 transient errors (`429`, `408`, `5xx`, timeout, connection errors,
 `StreamTruncated`) cool down that leg for `PAPERVAULT_LLM_FALLBACK_COOLDOWN_S`
@@ -139,9 +140,9 @@ seconds (default `120`, `<= 0` disables), while upstream quota/balance exhaustio
 `token_expired` (`400/401`, excluding proxy/API key 401s) cool down that leg for
 `PAPERVAULT_LLM_QUOTA_COOLDOWN_S` seconds (default `600`, `<= 0` disables) before
 probing it again. Genuine non-quota `400/401/403/422` errors fail fast and
-single-target roles (`intent`, `synth`, `eval_judge`) never cross-model fallback. `eval_judge`
-defaults to single-target `glm-5.4@max` so evaluation runs preserve a strict
-single-version ruler invariant.
+single-target roles (`intent`, `synth`) never cross-model fallback. `eval_judge`
+defaults to two-tier same-model `glm-5.4@max,relay-glm-5.4@max` (without Tier 3
+GPT fallback) so evaluation runs preserve a strict single-version ruler invariant.
 
 The retired symbolic level names (`flash`, `standard`, `pro`, `max`, `ultra` and
 `papervault-*`) are rejected with `ValueError` naming `PAPERVAULT_LLM_<ROLE>`.

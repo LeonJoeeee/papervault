@@ -23,14 +23,14 @@ from papervault.llm_routing import (
 
 ROLE_DEFAULTS = [
     ("intent", "gpt-6.1-terra@high"),
-    ("build", "glm-5.4@max,gpt-6.1-terra@high"),
+    ("build", "glm-5.4@max,relay-glm-5.4@max,gpt-6.1-terra@high"),
     ("keyword", "glm-5.3-flash@low,gpt-6.1-terra@low"),
     ("synth", "gpt-6.2-astra@xhigh"),
     ("gate", "glm-5.3-flash@high,gpt-6.1-terra@medium"),
     ("verify", "glm-5.3-flash@low,gpt-6.1-terra@low"),
     ("judge", "glm-5.3-flash@high,gpt-6.1-terra@medium"),
     ("decompose", "glm-5.3-flash@high,gpt-6.1-terra@high"),
-    ("eval_judge", "glm-5.4@max"),
+    ("eval_judge", "glm-5.4@max,relay-glm-5.4@max"),
 ]
 
 
@@ -94,10 +94,12 @@ def test_role_default_target_objects():
     )
     assert parse_targets(route("build")) == (
         ModelTarget("glm-5.4", reasoning_effort="max"),
+        ModelTarget("relay-glm-5.4", reasoning_effort="max"),
         ModelTarget("gpt-6.1-terra", reasoning_effort="high"),
     )
     assert parse_targets(route("eval_judge")) == (
         ModelTarget("glm-5.4", reasoning_effort="max"),
+        ModelTarget("relay-glm-5.4", reasoning_effort="max"),
     )
 
 
@@ -124,6 +126,8 @@ def test_glm_and_relay_glm_modifier_rules_and_wire_kwargs():
     for raw_model, want_model, efforts in (
         ("glm-5.4", "glm-5.4", ("low", "medium", "high", "max")),
         ("openai/GLM-5.4", "GLM-5.4", ("low", "medium", "high", "max")),
+        ("relay-glm-5.4", "relay-glm-5.4", ("low", "medium", "high", "max")),
+        ("openai/Relay-GLM-5.4", "Relay-GLM-5.4", ("low", "medium", "high", "max")),
         ("glm-5.3", "glm-5.3", ("low", "high", "max")),
         ("GLM-5.3-Flash", "GLM-5.3-Flash", ("low", "high", "max")),
         ("relay-glm-5.3", "relay-glm-5.3", ("low", "high", "max")),
@@ -321,6 +325,11 @@ def test_arbitrary_openai_compatible_modifier_rules_and_canonical_formatting():
         "glm-5.4@thinking",
         "glm-5.4@xhigh",
         "glm-5.4@bogus",
+        "relay-glm-5.4@none",
+        "relay-glm-5.4@nothinking",
+        "relay-glm-5.4@thinking",
+        "relay-glm-5.4@xhigh",
+        "relay-glm-5.4@bogus",
         "glm-5.3@none",
         "glm-5.3@nothinking",
         "glm-5.3@thinking",
@@ -407,10 +416,10 @@ def test_retired_legacy_env_vars_ignored(monkeypatch):
         "MIMO_MODEL",
     ):
         monkeypatch.setenv(var, "legacy-ignored-model")
-    assert route("build") == "glm-5.4@max,gpt-6.1-terra@high"
+    assert route("build") == "glm-5.4@max,relay-glm-5.4@max,gpt-6.1-terra@high"
     assert route("keyword") == "glm-5.3-flash@low,gpt-6.1-terra@low"
     assert route("verify") == "glm-5.3-flash@low,gpt-6.1-terra@low"
-    assert route("eval_judge") == "glm-5.4@max"
+    assert route("eval_judge") == "glm-5.4@max,relay-glm-5.4@max"
 
 
 def test_wire_kwargs_builders():
@@ -544,14 +553,14 @@ def test_doctor_accepts_concrete_route_defaults(tmp_path, monkeypatch, capsys):
     cli._check_config(report)
     assert report.failures == 0
     output = capsys.readouterr().out
-    assert "build=glm-5.4@max,gpt-6.1-terra@high" in output
+    assert "build=glm-5.4@max,relay-glm-5.4@max,gpt-6.1-terra@high" in output
     assert "synth=gpt-6.2-astra@xhigh" in output
     assert "keyword=glm-5.3-flash@low,gpt-6.1-terra@low" in output
     assert "judge=glm-5.3-flash@high,gpt-6.1-terra@medium" in output
     assert "gate=glm-5.3-flash@high,gpt-6.1-terra@medium" in output
     assert "verify=glm-5.3-flash@low,gpt-6.1-terra@low" in output
     assert "decompose=glm-5.3-flash@high,gpt-6.1-terra@high" in output
-    assert "eval_judge=glm-5.4@max" in output
+    assert "eval_judge=glm-5.4@max,relay-glm-5.4@max" in output
 
 
 def test_doctor_reports_retired_or_invalid_role_override(tmp_path, monkeypatch, capsys):
@@ -638,39 +647,11 @@ async def test_eval_and_baseline_callers_default_single_target_and_multi_target_
     )
     monkeypatch.setattr(judge_mimo.JA, "validate_judge_json", lambda d, n_gold_nuggets=None: None)
 
-    # --- A. Default eval_judge='glm-5.4@max': single-target ruler invariant (no cross-model fallback) ---
-    clear_fallback_cooldowns()
-    jm_single, jm_single_calls = make_client([FakeHTTPError(429), valid_judge_reply])
-    counters_single = {"ok": 0, "skip": 0, "fail": 0}
-    res_single = await judge_mimo._judge_one(
-        jm_single,
-        asyncio.Semaphore(1),
-        "vmq_r1",
-        "q1",
-        {"qid": "q1", "gold_keys": ["K1"], "nuggets": ["n1"]},
-        True,
-        counters_single,
-    )
-    assert res_single == ("vmq_r1", "q1", "ok", "attempt=2")
-    assert [c["model"] for c in jm_single_calls] == ["glm-5.4", "glm-5.4"]
-    assert all(c["reasoning_effort"] == "max" and "extra_body" not in c for c in jm_single_calls)
-    assert not is_model_cooled_down("glm-5.4")
-
-    # Single-target default raises on persistent 429 rather than crossing model families:
-    clear_fallback_cooldowns()
-    srb_single_down, srb_single_calls = make_client([FakeHTTPError(429, "weekly limit"), FakeHTTPError(429, "weekly limit")])
-    with pytest.raises(FakeHTTPError):
-        await srb._judge(
-            srb_single_down, "solar wind", [{"title": "Paper A", "year": 2024, "abstract": "abc"}]
-        )
-    assert [c["model"] for c in srb_single_calls] == ["glm-5.4", "glm-5.4"]
-
-    # --- B. Explicit multi-target override: same-family two-tier failover and cooldown ---
-    monkeypatch.setenv("PAPERVAULT_LLM_EVAL_JUDGE", "glm-5.4@max,relay-glm-5.3@max")
+    # --- A. Default eval_judge='glm-5.4@max,relay-glm-5.4@max': two-tier same-model ruler invariant ---
     clear_fallback_cooldowns()
     srb_client, srb_calls = make_client(
         [
-            FakeHTTPError(429, "Zhipu weekly limit 1308"),
+            FakeHTTPError(429, "Zhipu weekly limit 1310"),
             json.dumps({"items": [{"idx": 0, "score": 0.9}]}),
             json.dumps({"items": [{"idx": 0, "score": 0.8}]}),
         ]
@@ -679,16 +660,16 @@ async def test_eval_and_baseline_callers_default_single_target_and_multi_target_
         scores_1 = await srb._judge(
             srb_client, "solar wind", [{"title": "Paper A", "year": 2024, "abstract": "abc"}]
         )
-        # Second call while glm-5.4 is cooled down skips primary directly to relay-glm-5.3:
+        # Second call while glm-5.4 is cooled down skips primary directly to relay-glm-5.4:
         scores_2 = await srb._judge(
             srb_client, "solar wind", [{"title": "Paper A", "year": 2024, "abstract": "abc"}]
         )
     assert scores_1 == [0.9] and scores_2 == [0.8]
-    assert [c["model"] for c in srb_calls] == ["glm-5.4", "relay-glm-5.3", "relay-glm-5.3"]
+    assert [c["model"] for c in srb_calls] == ["glm-5.4", "relay-glm-5.4", "relay-glm-5.4"]
     assert all(c["reasoning_effort"] == "max" and "extra_body" not in c for c in srb_calls)
-    assert any("glm-5.4 -> relay-glm-5.3" in r.getMessage() for r in caplog.records)
+    assert any("glm-5.4 -> relay-glm-5.4" in r.getMessage() for r in caplog.records)
 
-    # When both same-family GLM legs are exhausted, eval_judge raises rather than crossing into GPT:
+    # When both same-model GLM-5.4 legs are exhausted, eval_judge raises rather than crossing into GPT:
     clear_fallback_cooldowns()
     srb_both_down, srb_both_calls = make_client(
         [
@@ -701,8 +682,8 @@ async def test_eval_and_baseline_callers_default_single_target_and_multi_target_
         await srb._judge(
             srb_both_down, "solar wind", [{"title": "Paper A", "year": 2024, "abstract": "abc"}]
         )
-    assert [c["model"] for c in srb_both_calls] == ["glm-5.4", "relay-glm-5.3", "relay-glm-5.3"]
-    assert all(c["model"] in {"glm-5.4", "relay-glm-5.3"} for c in srb_both_calls)
+    assert [c["model"] for c in srb_both_calls] == ["glm-5.4", "relay-glm-5.4", "relay-glm-5.4"]
+    assert all(c["model"] in {"glm-5.4", "relay-glm-5.4"} for c in srb_both_calls)
 
     # Deterministic non-quota 401/403 does NOT fail over:
     for non_quota_err in (FakeHTTPError(401), FakeHTTPError(403, "Forbidden: model access denied")):
@@ -720,7 +701,7 @@ async def test_eval_and_baseline_callers_default_single_target_and_multi_target_
         await srb._judge(cancel_client, "solar wind", [{"title": "Paper A", "year": 2024}])
     assert [c["model"] for c in cancel_calls] == ["glm-5.4"]
 
-    # _ab_u1_judge._judge: timeout on glm-5.4 fails over immediately to relay-glm-5.3@max
+    # _ab_u1_judge._judge: timeout on glm-5.4 fails over immediately to relay-glm-5.4@max
     clear_fallback_cooldowns()
     u1_client, u1_calls = make_client(
         [TimeoutError("upstream timeout"), json.dumps({"faithful": True, "reason": "direct"})]
@@ -731,7 +712,7 @@ async def test_eval_and_baseline_callers_default_single_target_and_multi_target_
         {"head": "A", "tail": "B", "description": "rel", "source_chunks": ["A causes B"]},
     )
     assert verdict is True
-    assert [c["model"] for c in u1_calls] == ["glm-5.4", "relay-glm-5.3"]
+    assert [c["model"] for c in u1_calls] == ["glm-5.4", "relay-glm-5.4"]
 
     # judge_mimo._judge_one: 429 on glm-5.4 fails over in attempt 1 without burning attempt
     clear_fallback_cooldowns()
@@ -747,7 +728,26 @@ async def test_eval_and_baseline_callers_default_single_target_and_multi_target_
         counters,
     )
     assert res == ("vmq_r1", "q1", "ok", "attempt=1")
-    assert [c["model"] for c in jm_calls] == ["glm-5.4", "relay-glm-5.3"]
+    assert [c["model"] for c in jm_calls] == ["glm-5.4", "relay-glm-5.4"]
+
+    # --- B. Explicit single-target override stays on glm-5.4 across outer retries ---
+    monkeypatch.setenv("PAPERVAULT_LLM_EVAL_JUDGE", "glm-5.4@max")
+    clear_fallback_cooldowns()
+    jm_single, jm_single_calls = make_client([FakeHTTPError(429), valid_judge_reply])
+    counters_single = {"ok": 0, "skip": 0, "fail": 0}
+    res_single = await judge_mimo._judge_one(
+        jm_single,
+        asyncio.Semaphore(1),
+        "vmq_r1",
+        "q1",
+        {"qid": "q1", "gold_keys": ["K1"], "nuggets": ["n1"]},
+        True,
+        counters_single,
+    )
+    assert res_single == ("vmq_r1", "q1", "ok", "attempt=2")
+    assert [c["model"] for c in jm_single_calls] == ["glm-5.4", "glm-5.4"]
+    assert all(c["reasoning_effort"] == "max" and "extra_body" not in c for c in jm_single_calls)
+    assert not is_model_cooled_down("glm-5.4")
 
     # --- C. 3-hop failover: glm -> relay (402 / 403 quota) -> gpt-6.1-terra ---
     monkeypatch.setenv(
@@ -972,6 +972,13 @@ async def test_eval_judges_omit_default_max_tokens_and_honor_judge_max_tokens(tm
         # HTTP 400 / 403 / 429 with quota/balance indicators:
         (403, "Insufficient user quota", None, None, True),
         (403, "预扣费额度失败, 用户剩余额度: $0.0002", None, None, True),
+        (
+            400,
+            r'litellm.BadRequestError: {"error":{"message":"\u5206\u7ec4\u9884\u6263\u8d39\u5931\u8d25"}}',
+            None,
+            None,
+            True,
+        ),
         (403, "账户余额不足", None, None, True),
         (400, "Your credit balance is too low to access the API", None, None, True),
         (403, "Account credits exhausted", None, None, True),
@@ -979,9 +986,10 @@ async def test_eval_judges_omit_default_max_tokens_and_honor_judge_max_tokens(tm
         (429, "5-hour usage window exceeded", None, None, True),
         (400, "已达到 5小时 使用限额", None, None, True),
         (403, "GLM Coding Plan 套餐已用尽", None, None, True),
-        # Zhipu subscription/billing codes 1113, 1304, 1308, 1309:
+        # Zhipu subscription/billing codes 1113, 1304, 1308, 1309, 1310:
         (400, "API error", {"error": {"code": "1308", "message": "limit"}}, None, True),
         (400, "API error", {"error": {"code": 1309, "message": "plan"}}, None, True),
+        (429, "API error", {"error": {"code": "1310", "message": "cap"}}, None, True),
         (403, "Error code: 1304", None, None, True),
         (400, "upstream failure", None, "1113", True),
         # Genuine non-quota 400 / 401 / 403 / 422 errors fail fast (False):

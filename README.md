@@ -84,7 +84,7 @@ or lifecycle logic.
 Every text LLM call selects one of nine roles via `PAPERVAULT_LLM_<ROLE>`
 (`<model>[@<modifier>][,<fallback>...]`; unset or blank uses the defaults below).
 Modifiers are validated per model family against the transparent LLM Gateway
-catalog: `glm-5.4*` accepts bare or `@low|@medium|@high|@max` and other
+catalog: `glm-5.4*`/`relay-glm-5.4*` accept bare or `@low|@medium|@high|@max` and other
 `glm-*`/`relay-glm-*` accept bare or `@low|@high|@max`
 (always-on thinking); `gpt-6.2-astra*`/`gpt-6.2-sol*`/`gpt-6-astra*`/`gpt-6.1-sol*`
 accept bare or `@low..@max`; `gpt-6.1-terra*`/`gpt-6-luna*` accept bare or
@@ -95,16 +95,17 @@ OpenAI-compatible model IDs (e.g. `gpt-4.1-mini`) accept bare, `@none..@max`, or
 `@thinking|@nothinking`. `max_tokens` is omitted on the wire by default unless
 an explicit ceiling env (`KS_LLM_MAX_TOKENS`, `PAPERVAULT_LIB_MAX_TOKENS`,
 `KS_SYNTH_MAX_TOKENS`, `JUDGE_MAX_TOKENS`) or caller cap is set. Multi-target
-routes follow the two-tier official GLM subscription → Codex
-subscription order and fail over immediately on transient upstream/transport
+routes drain official GLM subscription first — stepping through same-model
+`relay-glm-5.4` before Codex on `build` (three-tier), directly to Codex on
+`glm-5.3-flash` roles (two-tier), and failing over immediately on transient upstream/transport
 errors (`429`, `408`, `5xx`, timeout, connection errors, `StreamTruncated`)
 with `PAPERVAULT_LLM_FALLBACK_COOLDOWN_S` (default `120`s), as well as upstream
 quota/balance exhaustion (`402`, or quota-indicated `400/403/429`) and
 gateway-wrapped upstream OAuth `token_expired` (`400/401`, excluding client/proxy
 key auth failures) with `PAPERVAULT_LLM_QUOTA_COOLDOWN_S` (default `600`s)
 before re-probing each cooled-down non-final leg; `eval_judge` defaults to
-single-target `glm-5.4@max` (no cross-model fallback) so benchmarks preserve
-the single-ruler invariant. Retired `flash`..`ultra`
+two-tier same-model `glm-5.4@max,relay-glm-5.4@max` (no cross-model GPT fallback)
+so benchmarks preserve the strict single-version ruler invariant. Retired `flash`..`ultra`
 and `papervault-*` aliases raise `ValueError`. A supplied test/client handle
 bypasses role selection for that call.
 
@@ -114,11 +115,11 @@ bypasses role selection for that call.
 | S1 ingest/domain and return relevance judges; fuzzy `get_paper` resolution | `judge` | `glm-5.3-flash@high,gpt-6.1-terra@medium` |
 | S1 downloaded PDF identity verification | `verify` | `glm-5.3-flash@low,gpt-6.1-terra@low` |
 | S1 extracted-text chunk clarity review and document completeness gate | `gate` | `glm-5.3-flash@high,gpt-6.1-terra@medium` |
-| S2 knowledge build: entity/relation extraction and merge summaries | `build` | `glm-5.4@max,gpt-6.1-terra@high` |
+| S2 knowledge build: entity/relation extraction and merge summaries | `build` | `glm-5.4@max,relay-glm-5.4@max,gpt-6.1-terra@high` |
 | S2 query high/low-level keyword extraction when not supplied by decomposition | `keyword` | `glm-5.3-flash@low,gpt-6.1-terra@low` |
 | S2 multiquery decomposition and source-count/fan-out planning, including eval | `decompose` | `glm-5.3-flash@high,gpt-6.1-terra@high` |
 | S2 evidence-grounded answer synthesis, including eval | `synth` | `gpt-6.2-astra@xhigh` |
-| Evaluation answer and refusal judgments | `eval_judge` | `glm-5.4@max` |
+| Evaluation answer and refusal judgments | `eval_judge` | `glm-5.4@max,relay-glm-5.4@max` |
 
 Embedding (BGE-M3), reranking and OCR use their existing local/service paths and
 do not select text LLM roles. The prompt examples calibrate the planner, both

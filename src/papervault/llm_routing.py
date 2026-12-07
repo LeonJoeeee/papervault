@@ -25,7 +25,7 @@ EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 _RETIRED_LEVELS = frozenset({"flash", "standard", "pro", "max", "ultra"})
 _RETIRED_GATEWAY_ALIASES = frozenset(f"papervault-{lvl}" for lvl in _RETIRED_LEVELS)
 
-_GLM_MEDIUM_CAPABLE_PREFIXES = ("glm-5.4",)
+_GLM_MEDIUM_CAPABLE_PREFIXES = ("glm-5.4", "relay-glm-5.4")
 _GLM_MEDIUM_CAPABLE_EFFORTS = frozenset({"low", "medium", "high", "max"})
 _GLM_PREFIXES = ("glm-", "relay-glm-")
 _GLM_EFFORTS = frozenset({"low", "high", "max"})
@@ -39,14 +39,14 @@ _MIMO_GATEWAY_PREFIXES = ("mimo-v2.6-", "relay-mimo-v2.6-")
 
 _DEFAULT_ROUTES: dict[str, str] = {
     "intent": "gpt-6.1-terra@high",
-    "build": "glm-5.4@max,gpt-6.1-terra@high",
+    "build": "glm-5.4@max,relay-glm-5.4@max,gpt-6.1-terra@high",
     "keyword": "glm-5.3-flash@low,gpt-6.1-terra@low",
     "synth": "gpt-6.2-astra@xhigh",
     "gate": "glm-5.3-flash@high,gpt-6.1-terra@medium",
     "verify": "glm-5.3-flash@low,gpt-6.1-terra@low",
     "judge": "glm-5.3-flash@high,gpt-6.1-terra@medium",
     "decompose": "glm-5.3-flash@high,gpt-6.1-terra@high",
-    "eval_judge": "glm-5.4@max",
+    "eval_judge": "glm-5.4@max,relay-glm-5.4@max",
 }
 ROLES = tuple(_DEFAULT_ROUTES)
 
@@ -350,7 +350,19 @@ _QUOTA_SUBSTRINGS = (
     "5小时",
     "5-hour",
 )
-_ZHIPU_QUOTA_CODE_RE = re.compile(r"(?<![0-9a-z_-])(?:1113|1304|1308|1309)(?![0-9a-z_-])")
+_ZHIPU_QUOTA_CODE_RE = re.compile(r"(?<![0-9a-z_-])(?:1113|1304|1308|1309|1310)(?![0-9a-z_-])")
+_UNICODE_ESCAPE_RE = re.compile(r"\\+u([0-9a-fA-F]{4})")
+
+
+def _unescape_json_unicode(text: str) -> str:
+    if "\\u" not in text:
+        return text
+
+    def _replace(match: re.Match[str]) -> str:
+        cp = int(match.group(1), 16)
+        return match.group(0) if 0xD800 <= cp <= 0xDFFF else chr(cp)
+
+    return _UNICODE_ESCAPE_RE.sub(_replace, text)
 
 
 def http_status_code(exc: BaseException) -> int | None:
@@ -396,14 +408,14 @@ def _exception_error_text(exc: BaseException) -> str:
                 if isinstance(text, str) and text:
                     parts.append(text)
         cur = cur.__cause__ or cur.__context__
-    return " ".join(parts).lower()
+    return _unescape_json_unicode(" ".join(parts)).lower()
 
 
 def is_quota_exhaustion_error(exc: BaseException, code: int | None = None) -> bool:
     """Return True iff ``exc`` indicates upstream quota, billing, or relay balance exhaustion.
 
     Recognizes ``HTTP 402`` unconditionally, or ``HTTP 400/402/403/429`` responses carrying
-    quota/balance indicators or Zhipu subscription/billing codes (``1113|1304|1308|1309``).
+    quota/balance indicators or Zhipu subscription/billing codes (``1113|1304|1308|1309|1310``).
     Genuine non-quota ``400/401/403/422`` errors return False so callers continue failing fast.
     """
     resolved = http_status_code(exc) if code is None else code

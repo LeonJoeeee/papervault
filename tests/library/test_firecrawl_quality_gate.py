@@ -842,3 +842,96 @@ def test_firecrawl_aborts_registration_if_paper_identity_changes_during_gate(
     assert called == []
     assert not lib.has_extract(paper.key, "md")
     assert orig_gate is not None
+
+
+@responses.activate
+def test_firecrawl_springer_paywall_preview_rejected_deterministically(
+    lib, paper, firecrawl_env, monkeypatch
+):
+    """Springer/Nature paywall preview pages carry cookie banners + abstract +
+    full reference list (~35-50 KB) with zero body text. Reject them
+    deterministically before calling the LLM completeness gate or writing disk."""
+    springer_preview = (
+        "Your privacy, your choice\n-------------------------\n\n"
+        "We use essential cookies to make sure the site can function.\n\n"
+        "Abstract\n--------\n\n"
+        "Almost all theoretical and numerical models for cosmic ray modulation "
+        "in the heliosphere are based on Parker's transport equation.\n\n"
+        "This is a preview of subscription content, log in via an institution "
+        "to check access.\n\n"
+        "Access this article\n-------------------\n\n"
+        + ("Reference entry for cosmic ray modulation in the heliosphere.\n" * 40)
+    )
+    responses.add(
+        responses.POST, "https://api.firecrawl.dev/v1/scrape",
+        json={"success": True, "data": {"markdown": springer_preview}},
+        status=200,
+    )
+    gate_called = {"n": 0}
+
+    def fail_if_called(text, *, llm=None):
+        gate_called["n"] += 1
+        return {"complete": True, "reason": "should not run"}
+
+    monkeypatch.setattr("papervault.library.extract.completeness_gate", fail_if_called)
+
+    result = download._try_firecrawl_text_fallback(paper, lib)
+    assert result is False
+    assert gate_called["n"] == 0
+    assert not lib.has_extract(paper.key, "md")
+    events = [json.loads(line) for line in lib.manifest_path.read_text().splitlines()]
+    assert any(e.get("event") == "firecrawl_paywall_preview_detected" for e in events)
+
+
+@responses.activate
+def test_firecrawl_paywall_marker_beyond_head_does_not_false_positive(
+    lib, paper, firecrawl_env, monkeypatch
+):
+    """A real long paper quoting a paywall phrase deep in an appendix/reference
+    section (past the 12 KB head) must still proceed to the completeness gate."""
+    body = REAL_PAPER_MD + ("\n\nScientific analysis paragraph on heliospheric transport. " * 260)
+    body += "\n\nFootnote quoting 'This is a preview of subscription content' as a web-scraping example.\n"
+    responses.add(
+        responses.POST, "https://api.firecrawl.dev/v1/scrape",
+        json={"success": True, "data": {"markdown": body}},
+        status=200,
+    )
+    _patch_gate(monkeypatch, complete=True, reason="complete")
+    monkeypatch.setattr(
+        "papervault.library.extract.review_extract",
+        lambda text, *, llm=None: {"ok": True, "issues": [], "confidence": 0.95},
+    )
+
+    result = download._try_firecrawl_text_fallback(paper, lib)
+    assert result is True
+    assert lib.has_extract(paper.key, "md")
+
+
+def test_firecrawl_reentry_paywall_preview_rejected_even_when_gate_llm_down(
+    lib, paper, firecrawl_env, monkeypatch
+):
+    """On-disk re-entry gating must also deterministically reject Springer/Nature
+    subscription preview stubs without calling the LLM gate (so an LLM outage
+    cannot fail-open and permanently accept a paywall preview)."""
+    springer_preview = (
+        "---\nsource: firecrawl\nurl: https://doi.org/10.1023/a:1005014722123\n---\n\n"
+        "Abstract\n--------\n\n"
+        "Almost all theoretical models of cosmic ray modulation are based on Parker's equation.\n\n"
+        "This is a preview of subscription content, log in via an institution to check access.\n"
+    )
+    md_path = lib.md_path(paper.key)
+    md_path.parent.mkdir(parents=True, exist_ok=True)
+    md_path.write_text(springer_preview, encoding="utf-8")
+    paper.download_status = "ok"
+    paper.download_source = "firecrawl"
+    paper.abstract = "A real citable abstract."
+
+    def boom_gate(text, *, llm=None):
+        raise RuntimeError("gate LLM unreachable")
+
+    monkeypatch.setattr("papervault.library.extract.completeness_gate", boom_gate)
+
+    result = download._try_firecrawl_text_fallback(paper, lib)
+    assert result is False
+    assert not lib.has_extract(paper.key, "md")
+    assert paper.download_status == "metadata_only"

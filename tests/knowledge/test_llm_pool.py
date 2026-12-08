@@ -164,6 +164,24 @@ def test_env_fallback_when_file_missing(tmp_path, monkeypatch):
     assert keys == {"tp-envkey1"}
 
 
+def test_key_pool_gateway_mode_skips_missing_key_file_error_log(tmp_path, monkeypatch, caplog):
+    """In gateway mode (USE_GATEWAY=True), constructing KeyPool must not eagerly
+    read a missing llm_keys.json or emit a spurious ERROR log; disabling gateway
+    mode later still lazily reloads on demand."""
+    missing = tmp_path / "absent_keys.json"
+    monkeypatch.setattr(config, "USE_GATEWAY", True)
+    monkeypatch.setattr(config, "LLM_API_KEY", "")
+    with caplog.at_level("ERROR", logger="papervault.knowledge.store.llm"):
+        pool = KeyPool(missing)
+    assert not [r for r in caplog.records if "missing" in r.getMessage()]
+
+    # Switching back to direct mode still lazily loads env fallback on access.
+    monkeypatch.setattr(config, "USE_GATEWAY", False)
+    monkeypatch.setattr(config, "LLM_API_KEY", "tp-lazy")
+    monkeypatch.setattr(config, "LLM_BASE_URL", "https://sgp.example/v1")
+    assert {g["api_key"] for g in pool.active_groups} == {"tp-lazy"}
+
+
 # ---- req 2: success returns first good; per-request shuffle, stateless ------
 
 async def test_complete_returns_first_success(tmp_path, monkeypatch):

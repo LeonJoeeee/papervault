@@ -98,6 +98,28 @@ def _strip_frontmatter(text: str) -> str:
     return text[end + len("\n---\n"):].lstrip("\n")
 
 
+# Deterministic paywall-preview guard shared by both fresh Firecrawl scrapes
+# and on-disk re-entry gating. Publisher landing pages (especially Springer /
+# Nature) often render 30-50 KB of cookie banner + abstract + full reference
+# list with zero body text; checking the head catches them before an LLM gate
+# call (or fail-open outage) can accept them as full text.
+_PAYWALL_PREVIEW_HEAD_CHARS = 12000
+_PAYWALL_PREVIEW_MARKERS = (
+    "this is a preview of subscription content",   # Springer / Nature paywall stub
+    "you do not have access to this content",      # generic publisher paywall stub
+    "you do not have access to this article",      # Wiley / Elsevier / OUP stub
+    "rent or buy this article",                    # Springer / ReadCube stub
+)
+
+
+def _paywall_preview_marker(body: str) -> Optional[str]:
+    head = (body or "")[:_PAYWALL_PREVIEW_HEAD_CHARS].lower()
+    for marker in _PAYWALL_PREVIEW_MARKERS:
+        if marker in head:
+            return marker
+    return None
+
+
 def _gate_firecrawl_md(paper: Paper, library: Library, body: str,
                        *, target_url: str = "") -> bool:
     """Run the D5 completeness gate on a firecrawl md body and act on it.
@@ -123,13 +145,17 @@ def _gate_firecrawl_md(paper: Paper, library: Library, body: str,
     permanently destroy a good rendering; the reject must be confirmed by a
     second agreeing pass.
     """
-    try:
-        from ..extract import confirmed_completeness_gate
-        gate = confirmed_completeness_gate(body)  # body only, frontmatter must not confuse LLM
-    except Exception as exc:
-        gate = {"complete": True, "reason": "gate_call_error"}
-        library.log({"event": "firecrawl_gate_error",
-                     "key": paper.key, "exc": str(exc)})
+    preview_marker = _paywall_preview_marker(body)
+    if preview_marker is not None:
+        gate = {"complete": False, "reason": f"paywall_preview:{preview_marker}"}
+    else:
+        try:
+            from ..extract import confirmed_completeness_gate
+            gate = confirmed_completeness_gate(body)  # body only, frontmatter must not confuse LLM
+        except Exception as exc:
+            gate = {"complete": True, "reason": "gate_call_error"}
+            library.log({"event": "firecrawl_gate_error",
+                         "key": paper.key, "exc": str(exc)})
 
     if not gate.get("complete", True):
         # Reject: no full text from firecrawl either. Remove the md + clear the

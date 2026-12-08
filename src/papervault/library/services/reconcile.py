@@ -349,6 +349,36 @@ def _needs_abstract(p, library: Optional[Library] = None, *,
     return (current - attempted_dt) >= _dt.timedelta(days=_ABSTRACT_RETRY_DAYS)
 
 
+_BOILERPLATE_ABSTRACT_PATTERNS = (
+    re.compile(r"\b(?:essential|optional)\s+cookies?\b", re.IGNORECASE),
+    re.compile(r"\b(?:accept|reject)\s+(?:all\s+|optional\s+)?cookies?\b", re.IGNORECASE),
+    re.compile(r"\bmanage\s+(?:your\s+)?cookie\s+preferences\b", re.IGNORECASE),
+    re.compile(r"\bconsent\s+to\s+the\s+processing\s+of\s+your\s+personal\s+data\b", re.IGNORECASE),
+    re.compile(r"\bthis\s+is\s+a\s+preview\s+of\s+subscription\s+content\b", re.IGNORECASE),
+    re.compile(r"\blog\s+in\s+via\s+an\s+institution\b", re.IGNORECASE),
+    re.compile(r"\byou\s+do\s+not\s+have\s+access\s+to\s+this\s+(?:content|article)\b", re.IGNORECASE),
+    re.compile(r"\bsubscribe\s+and\s+save\b", re.IGNORECASE),
+    re.compile(r"\b(?:buy|rent)\s+this\s+(?:article|chapter)\b", re.IGNORECASE),
+    re.compile(r"\bjavascript\s+(?:is\s+disabled|must\s+be\s+enabled)\b", re.IGNORECASE),
+)
+
+
+def _is_boilerplate_abstract(text: str) -> bool:
+    """True when ``text`` is cookie/privacy/paywall boilerplate rather than a paper abstract."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return True
+    return any(pat.search(cleaned) for pat in _BOILERPLATE_ABSTRACT_PATTERNS)
+
+
+def _strip_yaml_frontmatter(txt: str) -> str:
+    if txt.startswith("---\n"):
+        end = txt.find("\n---\n", 4)
+        if end >= 0:
+            return txt[end + len("\n---\n"):].lstrip("\n")
+    return txt
+
+
 def _clean_extract_text(s: str) -> str:
     s = re.sub(r"<[^>]+>", " ", s)
     s = re.sub(r"[*#`]+", " ", s)
@@ -370,16 +400,23 @@ def _abstract_section(library: Library, p) -> str:
     """The row's OWN VERBATIM labelled Abstract section from its extracted full
     text. '' if no extract / no labelled abstract. Local, no network, no
     generation — the safest source."""
-    txt = _read_extract_head(library, p, 30000)
+    txt = _strip_yaml_frontmatter(_read_extract_head(library, p, 30000))
     if not txt:
         return ""
-    m = re.search(
-        r"(?:^|\n)\s*(?:\*\*|#+\s*)?abstract\b[\s.:*]*\n?(.{120,2500}?)"
-        r"(?:\n\s*(?:\*\*|#+\s*)?(?:1\.?\s+)?(?:introduction|keywords|key words|"
-        r"contents)\b|\n\s*\n\s*\n)", txt, re.IGNORECASE | re.DOTALL)
-    if m:
+    pattern = re.compile(
+        r"(?:^|\n)[ \t]*(?:\*\*|#{1,6}[ \t]+)?abstract\b[ \t.:*]*"
+        r"(?:(?:\n[ \t]*[-=]{3,}[ \t]*)?\n+|[ \t]+)(.{0,2500}?)"
+        r"(?=\n[ \t]*(?:\*\*|#{1,6}[ \t]+)?(?:1\.?[ \t]+)?(?:introduction|keywords|key words|"
+        r"contents)\b"
+        r"|\n[ \t]*#{1,6}[ \t]+\S"
+        r"|\n[ \t]*[^\n]{2,120}\n[ \t]*[-=]{3,}[ \t]*(?:\n|$)"
+        r"|\n[ \t]*this is a preview of subscription content\b"
+        r"|\n[ \t]*\n[ \t]*\n)",
+        re.IGNORECASE | re.DOTALL,
+    )
+    for m in pattern.finditer(txt):
         ab = _clean_extract_text(m.group(1))
-        if 120 <= len(ab) <= 2600:
+        if 120 <= len(ab) <= 2600 and not _is_boilerplate_abstract(ab):
             return ab
     return ""
 
@@ -388,14 +425,16 @@ def _opening_paragraph(library: Library, p) -> str:
     """LAST-RESORT abstract: the FIRST substantive PROSE paragraph in the head of
     the row's own extract (an old paper / letter with no labelled Abstract — its
     lede serves as the abstract). Tightened to skip headers / author-affiliation
-    blocks / reference lists / figure-table captions, so it does not store a
-    non-abstract paragraph as the abstract (verified drill finding)."""
-    txt = _read_extract_head(library, p, 12000)
+    blocks / reference lists / figure-table captions / cookie-paywall banners,
+    so it does not store a non-abstract paragraph as the abstract (verified drill finding)."""
+    txt = _strip_yaml_frontmatter(_read_extract_head(library, p, 12000))
     if not txt:
         return ""
     for para in re.split(r"\n\s*\n", txt)[:25]:        # document head only
         c = _clean_extract_text(para)
         if len(c) < 200:
+            continue
+        if _is_boilerplate_abstract(c):
             continue
         low = " " + c.lower() + " "
         stop = sum(low.count(w) for w in
@@ -438,7 +477,7 @@ async def _abstract_probe(library: Library, p, *, polite_deadline: Optional[floa
             from ..fetch import _fetch_abstract_by_doi_3state
             async with _abstract_sem:
                 status, got = await asyncio.to_thread(_fetch_abstract_by_doi_3state, doi)
-            if status == "ok" and len((got or "").strip()) >= 60:
+            if status == "ok" and len((got or "").strip()) >= 60 and not _is_boilerplate_abstract(got):
                 return ("ok", got.strip())
             if status == "transient":
                 doi_transient = True
@@ -516,6 +555,17 @@ async def _abstract_sweep(library: Library, *, cap: int) -> int:
     return filled
 
 
+def _find_missing_extract_paths(papers, library: Library) -> list[tuple[str, str]]:
+    """Pure disk-stat pass (off-loop safe) for extracts missing md_path/txt_path."""
+    fixes: list[tuple[str, str]] = []
+    for p in papers:
+        if not (p.md_path or "").strip() and library.has_extract(p.key, "md"):
+            fixes.append((p.key, "md"))
+        if not (p.txt_path or "").strip() and library.has_extract(p.key, "txt"):
+            fixes.append((p.key, "txt"))
+    return fixes
+
+
 async def _path_backfill_sweep(library: Library) -> int:
     """Consistency backfill (add-only): a Paper whose md/txt EXISTS on disk but
     whose ``md_path``/``txt_path`` field is null — a torn write between the
@@ -524,14 +574,13 @@ async def _path_backfill_sweep(library: Library) -> int:
     it keeps the persisted record self-consistent (metadata⟷extract). The on-disk
     canonical location is the truth; set the relative path. NEVER overwrites a
     non-null path. Save ONCE under the write lock."""
-    fixes: list[tuple[str, str]] = []           # (key, fmt)
-    for scanned, p in enumerate(library.all_papers(), 1):
-        if not (p.md_path or "").strip() and library.has_extract(p.key, "md"):
-            fixes.append((p.key, "md"))
-        if not (p.txt_path or "").strip() and library.has_extract(p.key, "txt"):
-            fixes.append((p.key, "txt"))
-        if scanned % _BATCH_SIZE == 0:
-            await asyncio.sleep(0)
+    papers = library.all_papers()
+    fixes: list[tuple[str, str]] = []
+    for start in range(0, len(papers), _BATCH_SIZE):
+        batch = papers[start:start + _BATCH_SIZE]
+        batch_fixes = await asyncio.to_thread(_find_missing_extract_paths, batch, library)
+        if batch_fixes:
+            fixes.extend(batch_fixes)
     if not fixes:
         return 0
     n = 0
@@ -550,6 +599,35 @@ async def _path_backfill_sweep(library: Library) -> int:
             await asyncio.to_thread(library.save)
     log.info("reconcile: path-backfill set %d md/txt path fields", n)
     return n
+
+
+def _scan_routing_batch(
+    batch: list,
+    library: Library,
+) -> tuple[int, list[str], list[str], list[str], int, list[tuple[str, str]]]:
+    """Run synchronous disk-stat routing classification for one batch off-loop."""
+    scanned = 0
+    to_download: list[str] = []
+    to_extract: list[str] = []
+    deferred_extract: list[str] = []
+    terminal = 0
+    item_errors: list[tuple[str, str]] = []
+    for paper in batch:
+        scanned += 1
+        try:
+            route = classify(paper, library)
+            if route == DOWNLOAD:
+                to_download.append(paper.key)
+            elif route == EXTRACT:
+                if extract_defer.is_extract_deferred(paper, library):
+                    deferred_extract.append(paper.key)
+                else:
+                    to_extract.append(paper.key)
+            else:  # TERMINAL — audit-only, never auto-revive.
+                terminal += 1
+        except Exception as exc:
+            item_errors.append((getattr(paper, "key", "?"), repr(exc)[:200]))
+    return scanned, to_download, to_extract, deferred_extract, terminal, item_errors
 
 
 async def reconcile_once(
@@ -594,37 +672,39 @@ async def reconcile_once(
     deferred_extract: list[str] = []
 
     papers = library.all_papers()
-    for start in range(0, len(papers), batch_size):
-        batch = papers[start:start + batch_size]
-        for paper in batch:
-            counts["scanned"] += 1
+    # Keep disk-stat routing off the event loop in bounded batches so slow HDD
+    # stats never stall MCP serving, while still honoring ``batch_size``.
+    effective_batch = max(1, batch_size)
+    for start in range(0, len(papers), effective_batch):
+        batch = papers[start:start + effective_batch]
+        scanned, to_dl, to_ex, batch_deferred, terminal, item_errors = await asyncio.to_thread(
+            _scan_routing_batch, batch, library
+        )
+        counts["scanned"] += scanned
+        counts["terminal"] += terminal
+        for key in to_dl:
             try:
-                route = classify(paper, library)
-                if route == DOWNLOAD:
-                    download_queue.add(paper.key, concurrency.PRIORITY_NORMAL)
-                    counts["download"] += 1
-                elif route == EXTRACT:
-                    if extract_defer.is_extract_deferred(paper, library):
-                        # Skip: extraction was transport-deferred against this
-                        # exact PDF and the backend has not recovered. Auto-lifts
-                        # on artifact change or a sibling extract success (#43).
-                        deferred_extract.append(paper.key)
-                        counts["extract_deferred"] += 1
-                    else:
-                        prio = await _prio_by_pages(library, paper.key)
-                        extract_queue.add(paper.key, prio)
-                        counts["extract"] += 1
-                else:  # TERMINAL — audit-only, never auto-revive.
-                    counts["terminal"] += 1
+                download_queue.add(key, concurrency.PRIORITY_NORMAL)
+                counts["download"] += 1
             except Exception as exc:
-                # One bad record (corrupt row, transient disk error) must not
-                # abort the whole sweep — log it and move on (SDD §6.4).
                 counts["errors"] += 1
                 library.log({"event": "reconcile_item_error",
-                             "key": getattr(paper, "key", "?"),
-                             "error": repr(exc)[:200]})
-        # Yield between batches so a large sweep doesn't monopolize the loop.
-        await asyncio.sleep(0)
+                             "key": key, "error": repr(exc)[:200]})
+        for key in to_ex:
+            try:
+                prio = await _prio_by_pages(library, key)
+                extract_queue.add(key, prio)
+                counts["extract"] += 1
+            except Exception as exc:
+                counts["errors"] += 1
+                library.log({"event": "reconcile_item_error",
+                             "key": key, "error": repr(exc)[:200]})
+        if batch_deferred:
+            deferred_extract.extend(batch_deferred)
+            counts["extract_deferred"] += len(batch_deferred)
+        for key, err in item_errors:
+            counts["errors"] += 1
+            library.log({"event": "reconcile_item_error", "key": key, "error": err})
 
     # Issue #43 recovery probe: while papers are transport-deferred, still promote
     # a small bounded canary slice each sweep. If the backend has recovered, a
@@ -703,7 +783,13 @@ async def reconcile_once(
         counts["extract_deferred"], counts["extract_canary"],
         counts["terminal"], counts["errors"],
     )
-    await asyncio.to_thread(concurrency.trim_process_memory)
+    did_work = any(
+        counts.get(k, 0) > 0
+        for k in ("download", "extract", "extract_canary", "enriched",
+                  "doi_resolved", "abstract_filled", "path_backfilled")
+    )
+    if did_work:
+        await asyncio.to_thread(concurrency.trim_process_memory)
     return counts
 
 

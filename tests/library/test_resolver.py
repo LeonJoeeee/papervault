@@ -179,7 +179,140 @@ def test_resolve_token_disjoint_target_reachable_via_llm(tmp_path):
             return '{"matches": [{"i": 1, "confidence": 0.97, "reason": "match"}]}'
 
     svc = ResolverService(lib, llm=RecognisingLLM())
-    # "2013" is digits-only (stripped by the alpha tokenizer) → keyword score 0.
+    # "2013" matches year via the alphanumeric tokenizer → admitted to the LLM.
     out = svc.resolve("2013")
-    assert seen_candidate_count["n"] >= 1, "0-overlap target was NOT admitted to the LLM"
+    assert seen_candidate_count["n"] >= 1, "target was NOT admitted to the LLM"
     assert out and out[0]["key"] == lib.all_papers()[0].key
+
+
+def test_resolve_truly_token_disjoint_target_reachable_via_llm(tmp_path):
+    """When NO candidate has positive alphanumeric overlap, _LLM_ADMIT_FLOOR
+    still hands the top-N candidates to the LLM so token-disjoint queries stay
+    reachable."""
+    lib = Library(tmp_path)
+    lib.upsert({"title": "Heliospheric modulation of galactic cosmic rays",
+                "authors": ["Potgieter"], "year": 2013, "venue": "Living Reviews",
+                "abstract": "transport theory", "doi": "10.1/z"})
+
+    seen_candidate_count = {"n": 0}
+
+    class RecognisingLLM:
+        def call(self, msgs):
+            user = msgs[-1]["content"]
+            seen_candidate_count["n"] = user.count('"key"')
+            return '{"matches": [{"i": 1, "confidence": 0.95, "reason": "match"}]}'
+
+    svc = ResolverService(lib, llm=RecognisingLLM())
+    out = svc.resolve("xyzzy9999")
+    assert seen_candidate_count["n"] == 1
+    assert out and out[0]["key"] == lib.all_papers()[0].key
+
+
+def test_keyword_score_preserves_year_and_alphanumeric_tokens():
+    parker_1965 = type("P", (), {
+        "title": "The passage of energetic charged particles through interplanetary space",
+        "venue": "Planetary and Space Science",
+        "abstract": "Cosmic ray diffusion.",
+        "authors": ["E. Parker"],
+        "year": 1965,
+    })()
+    psp_2024 = type("P", (), {
+        "title": "Parker Solar Probe observations of switchbacks",
+        "venue": "ApJ",
+        "abstract": "Solar wind turbulence measurements.",
+        "authors": ["J. Smith"],
+        "year": 2024,
+    })()
+    assert _keyword_score("Parker 1965", parker_1965) == 1.0
+    assert _keyword_score("Parker 1965", psp_2024) == pytest.approx(0.5)
+
+
+def test_resolve_author_year_not_drowned_by_same_surname_decoys(tmp_path):
+    """Regression for get_paper(['Parker 1965']) returning not_found when
+    hundreds of Parker Solar Probe papers tied at 1.0 after digits were stripped."""
+    lib = Library(tmp_path)
+    # 35 decoys mentioning Parker (exceeding _MAX_LLM_CANDIDATES=30), including
+    # one that even cites 'Parker (1965)' in its abstract.
+    for i in range(35):
+        lib.upsert({
+            "title": f"Parker Solar Probe encounter {i} turbulence study",
+            "authors": [f"Author{i}"],
+            "year": 2020 + (i % 5),
+            "abstract": "Following Parker (1965), we analyze solar wind waves." if i == 0 else "Solar wind study.",
+            "doi": f"10.1/psp-{i}",
+            "citation_count": 100 + i,
+        })
+    p1, _ = lib.upsert({
+        "title": "The passage of energetic charged particles through interplanetary space",
+        "authors": ["E. Parker"],
+        "year": 1965,
+        "abstract": "Fokker-Planck cosmic ray diffusion.",
+        "doi": "10.1016/0032-0633(65)90131-5",
+        "citation_count": 1463,
+    })
+    p2, _ = lib.upsert({
+        "title": "Dynamical Theory of the Solar Wind",
+        "authors": ["Parker, E. N."],
+        "year": 1965,
+        "abstract": "Supersonic expansion of the solar corona.",
+        "doi": "10.1007/bf00216273",
+        "citation_count": 526,
+    })
+
+    offered_keys: list[str] = []
+
+    class CaptureLLM:
+        def call(self, msgs):
+            import json as _json
+            user = msgs[-1]["content"]
+            payload = _json.loads(user.split("Candidates (JSON):\n", 1)[1])
+            offered_keys.extend(item["key"] for item in payload)
+            return '{"matches": [{"i": 1, "confidence": 0.85, "reason": "Parker 1965"}, {"i": 2, "confidence": 0.85, "reason": "Parker 1965"}]}'
+
+    svc = ResolverService(lib, llm=CaptureLLM())
+    out = svc.resolve("Parker 1965", top_k=5)
+    # Both 1965 Parker papers must lead the candidate list ahead of abstract-only decoys.
+    assert offered_keys[:2] == [p1.key, p2.key]
+    assert [c["key"] for c in out] == [p1.key, p2.key]
+
+    # End-to-end _resolve_identifier should return ambiguous (not not_found) with both papers.
+    from papervault.library.mcp.server import _resolve_identifier
+    res = _resolve_identifier("Parker 1965", lib, svc)
+    assert res["status"] == "ambiguous"
+    assert [c["key"] for c in res["candidates"]] == [p1.key, p2.key]
+
+
+def test_resolve_llm_outage_does_not_auto_resolve_abstract_citation_coincidence(tmp_path):
+    """During an LLM outage, a 2024 paper that merely cites 'Parker (1965)' in its
+    abstract must NOT clear the 0.95 keyword auto-resolve floor for 'Parker 1965'."""
+    from papervault.library.mcp.server import _resolve_identifier, _should_auto_resolve
+
+    lib = Library(tmp_path)
+    lib.upsert({
+        "title": "Parker Solar Probe measurements of the solar wind",
+        "authors": ["J. Smith"],
+        "year": 2024,
+        "venue": "ApJ",
+        "abstract": "We use the method of Parker (1965) to analyze solar wind observations.",
+        "doi": "10.1/smith-2024",
+    })
+    lib.upsert({
+        "title": "Parker Solar Probe observations of switchbacks",
+        "authors": ["K. Lee"],
+        "year": 2025,
+        "venue": "ApJ",
+        "abstract": "We report new observations of magnetic switchbacks.",
+        "doi": "10.1/lee-2025",
+    })
+
+    class BrokenLLM:
+        def call(self, _):
+            raise RuntimeError("gateway down")
+
+    svc = ResolverService(lib, llm=BrokenLLM())
+    out = svc.resolve("Parker 1965")
+    assert out
+    assert out[0]["score"] < 0.95
+    assert not _should_auto_resolve(out)
+    res = _resolve_identifier("Parker 1965", lib, svc)
+    assert res["status"] == "ambiguous"

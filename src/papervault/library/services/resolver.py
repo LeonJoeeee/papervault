@@ -17,21 +17,51 @@ from ..store import Library
 _MAX_LLM_CANDIDATES = 30
 
 
-def _keyword_score(query: str, paper: Paper) -> float:
-    """Cheap textual relevance: token overlap with title + venue + first 200 abs chars."""
-    q = re.findall(r"[a-zA-Z]+", query.lower())
+def _tokenize(text: str) -> list[str]:
+    """Alphanumeric word tokens so years and numeric identifiers survive matching."""
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def _field_overlap(q: list[str], *fields: str) -> float:
     if not q:
         return 0.0
-    blob = " ".join([
-        paper.title.lower(),
-        paper.venue.lower(),
-        (paper.abstract or "")[:300].lower(),
-        " ".join(paper.authors).lower(),
+    tokens = set(_tokenize(" ".join(fields)))
+    return sum(1 for t in q if t in tokens) / len(q)
+
+
+def _keyword_score(query: str, paper: Paper) -> float:
+    """Cheap textual relevance: alphanumeric token overlap with title, venue,
+    first 300 abstract chars, authors, and publication year."""
+    q = _tokenize(query)
+    if not q:
+        return 0.0
+    return _field_overlap(
+        q,
+        paper.title,
+        paper.venue,
+        (paper.abstract or "")[:300],
+        " ".join(paper.authors),
         str(paper.year or ""),
-    ])
-    tokens = set(re.findall(r"[a-zA-Z]+", blob))
-    overlap = sum(1 for t in q if t in tokens) / max(len(q), 1)
-    return overlap
+    )
+
+
+def _degraded_keyword_score(q_tokens: list[str], raw_score: float, paper: Paper) -> float:
+    """Cap abstract-only keyword matches below the 0.95 keyword auto-resolve floor.
+
+    During an LLM outage a modern paper that merely cites 'Parker (1965)' in its
+    abstract must not auto-resolve as 'found' for 'Parker 1965'; require full
+    header overlap (title/authors/year/venue) to reach >= 0.95.
+    """
+    header = _field_overlap(
+        q_tokens,
+        paper.title,
+        " ".join(paper.authors),
+        str(paper.year or ""),
+        paper.venue,
+    )
+    if header < 1.0:
+        return min(raw_score, 0.9)
+    return raw_score
 
 
 # Fallback admission count for the all-zero case. The s>0 keyword pre-filter
@@ -101,9 +131,20 @@ class ResolverService:
         if not papers:
             return []
 
+        q_tokens = _tokenize(query)
+
+        def _prelim_rank_key(item: tuple[float, Paper]) -> tuple[float, float, float, int]:
+            score, p = item
+            authors_str = " ".join(p.authors)
+            year_str = str(p.year or "")
+            author_year = _field_overlap(q_tokens, authors_str, year_str)
+            header = _field_overlap(q_tokens, p.title, authors_str, year_str, p.venue)
+            cites = getattr(p, "citation_count", 0) or 0
+            return (score, author_year, header, cites)
+
         scored = sorted(
             ((_keyword_score(query, p), p) for p in papers),
-            key=lambda x: x[0], reverse=True,
+            key=_prelim_rank_key, reverse=True,
         )
         # Admission to the LLM rerank: prefer the keyword-positive candidates;
         # but when NONE score positive, still admit the top-N by score (all 0)
@@ -126,13 +167,11 @@ class ResolverService:
             # Degraded (no-LLM) path: only the keyword-positive candidates are
             # trustworthy without an LLM to judge — never surface a 0-overlap
             # candidate as a keyword match.
-            kw = [(s, p) for s, p in prelim if s > 0]
-            return [_candidate_dict(p, s, self.library, score_kind="keyword")
-                    for s, p in kw[:top_k]]
+            return self._keyword_fallback(q_tokens, prelim, top_k)
 
-        return self._llm_rerank(query, prelim, top_k=top_k, min_confidence=min_confidence)
+        return self._llm_rerank(query, q_tokens, prelim, top_k=top_k, min_confidence=min_confidence)
 
-    def _llm_rerank(self, query: str, prelim: list[tuple[float, Paper]],
+    def _llm_rerank(self, query: str, q_tokens: list[str], prelim: list[tuple[float, Paper]],
                     *, top_k: int, min_confidence: float) -> list[dict]:
         items = []
         for i, (_, p) in enumerate(prelim, 1):
@@ -151,7 +190,10 @@ class ResolverService:
             "library. Return ONLY a JSON object on one line: "
             '{"matches": [{"i": <int>, "confidence": 0..1, "reason": "<short>"}, ...]}. '
             "Order by confidence descending. Skip entries you have no signal for. "
-            "Confidence > 0.7 means strong signal."
+            "Confidence > 0.7 means strong signal. Score each matching candidate "
+            "independently: when an underspecified query (such as 'Author Year') "
+            "genuinely matches multiple entries, give each genuine match a high "
+            "confidence (>= 0.8) instead of splitting probability across them."
         )
         prompt_user = (
             f"Query: {query}\n\n"
@@ -165,15 +207,15 @@ class ResolverService:
         except Exception:
             # LLM down → fall back to keyword score (tagged so the server's
             # auto-resolve gate holds it to the stricter keyword floor).
-            return self._keyword_fallback(prelim, top_k)
+            return self._keyword_fallback(q_tokens, prelim, top_k)
 
         m = re.search(r"\{.*\}", raw or "", re.S)
         if not m:
-            return self._keyword_fallback(prelim, top_k)
+            return self._keyword_fallback(q_tokens, prelim, top_k)
         try:
             parsed = json.loads(m.group(0))
         except json.JSONDecodeError:
-            return self._keyword_fallback(prelim, top_k)
+            return self._keyword_fallback(q_tokens, prelim, top_k)
 
         out = []
         for match in parsed.get("matches", [])[:top_k]:
@@ -190,7 +232,7 @@ class ResolverService:
             out.append(_candidate_dict(paper, conf, self.library, score_kind="llm"))
         return out
 
-    def _keyword_fallback(self, prelim: list[tuple[float, Paper]],
+    def _keyword_fallback(self, q_tokens: list[str], prelim: list[tuple[float, Paper]],
                           top_k: int) -> list[dict]:
         """Degraded-path result (LLM down / unusable response): keyword-overlap
         scored candidates, tagged ``score_kind="keyword"`` so the server applies
@@ -199,5 +241,12 @@ class ResolverService:
         is NOT a keyword match and must not auto-resolve on a degraded path.
         """
         kw = [(s, p) for s, p in prelim if s > 0]
-        return [_candidate_dict(p, s, self.library, score_kind="keyword")
-                for s, p in kw[:top_k]]
+        return [
+            _candidate_dict(
+                p,
+                _degraded_keyword_score(q_tokens, s, p),
+                self.library,
+                score_kind="keyword",
+            )
+            for s, p in kw[:top_k]
+        ]

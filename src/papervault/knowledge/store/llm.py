@@ -507,7 +507,8 @@ class KeyPool:
         # Gateway-mode (KS_USE_GATEWAY=1) cache: ONE AsyncOpenAI pointing at the LiteLLM proxy
         # (vs the per-(base,key) self._clients above). Lazily built on first gateway call.
         self._gw_client: AsyncOpenAI | None = None
-        self._reload_if_changed()
+        if not config.USE_GATEWAY:
+            self._reload_if_changed()
 
     # ---- hot-read (mtime-cached) ----
     def _reload_if_changed(self) -> None:

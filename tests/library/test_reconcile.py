@@ -107,6 +107,139 @@ async def test_abstract_extract_reads_run_off_loop(tmp_path, monkeypatch, labell
         lib.close()
 
 
+def test_abstract_section_parses_setext_heading_and_stops_before_paywall_banner(tmp_path):
+    """Springer firecrawl renders 'Abstract\\n--------' followed by 'This is a preview of
+    subscription content' with no Introduction heading. _abstract_section must extract
+    the real abstract instead of falling through to the cookie consent banner."""
+    lib = Library(tmp_path)
+    p = _mk(lib, "Potgieter1998a", "ok", md=False)
+    real_abstract = (
+        "Almost all theoretical and numerical models for the modulation of cosmic ray "
+        "in the heliosphere are based on Parker's transport equation which contains all "
+        "the important basic physical processes over the 22-year solar cycle."
+    )
+    md = (
+        "---\nsource: firecrawl\nurl: https://doi.org/10.1023/a:1005014722123\n---\n\n"
+        "Your privacy, your choice\n-------------------------\n\n"
+        "We use essential cookies to make sure the site can function. We also use optional "
+        "cookies for advertising, personalisation of content, usage analysis, and social "
+        "media, as well as to allow video information to be shared for marketing purposes.\n\n"
+        "Abstract\n--------\n\n"
+        f"{real_abstract}\n\n"
+        "This is a preview of subscription content, log in via an institution to check access.\n\n"
+        "Access this article\n-------------------\n"
+    )
+    lib.md_path(p.key).write_text(md, encoding="utf-8")
+    p.md_path = f"extracts/md/{p.key}.md"
+    assert reconcile._abstract_section(lib, p) == real_abstract
+    assert reconcile._opening_paragraph(lib, p) == real_abstract
+
+
+@pytest.mark.parametrize("intro_heading", ["Introduction\n------------", "## Introduction"])
+def test_abstract_section_short_abstract_does_not_bleed_into_introduction(tmp_path, intro_heading):
+    """A real abstract shorter than the 120-char floor must stop at the Introduction
+    heading and return '' rather than crossing Introduction to grab the next section."""
+    lib = Library(tmp_path)
+    p = _mk(lib, "ShortAbs2024", "ok", md=False)
+    short_ab = "We report the first direct measurement of cosmic ray transport across the outer heliosphere."
+    intro = (
+        "The outer heliosphere contains a number of regions where the importance of "
+        "particle scattering can be compared with solar activity and magnetic field structure."
+    )
+    md = f"Abstract\n--------\n\n{short_ab}\n\n{intro_heading}\n\n{intro}\n\nMethods\n-------\n\nWe used Voyager data.\n"
+    lib.md_path(p.key).write_text(md, encoding="utf-8")
+    p.md_path = f"extracts/md/{p.key}.md"
+    assert reconcile._abstract_section(lib, p) == ""
+
+
+def test_opening_paragraph_skips_cookie_and_paywall_boilerplate(tmp_path):
+    """When no labelled Abstract exists, _opening_paragraph must never store a GDPR
+    cookie consent or paywall preview paragraph as the paper's abstract."""
+    lib = Library(tmp_path)
+    p = _mk(lib, "CookieOnly2024", "ok", md=False)
+    md = (
+        "---\nsource: firecrawl\n---\n\n"
+        "We use essential cookies to make sure the site can function. We also use optional "
+        "cookies for advertising, personalisation of content, usage analysis, and social "
+        "media, as well as to allow video information to be shared for marketing purposes.\n\n"
+        "By accepting optional cookies, you consent to the processing of your personal data "
+        "including transfers to third parties outside of the European Economic Area with "
+        "varying standards of data protection in this service.\n"
+    )
+    lib.md_path(p.key).write_text(md, encoding="utf-8")
+    p.md_path = f"extracts/md/{p.key}.md"
+    assert reconcile._abstract_section(lib, p) == ""
+    assert reconcile._opening_paragraph(lib, p) == ""
+
+
+@pytest.mark.asyncio
+async def test_abstract_probe_rejects_boilerplate_doi_response(tmp_path, monkeypatch):
+    lib = Library(tmp_path)
+    p = _mk(lib, "DoiBoilerplate2024", "metadata_only")
+    p.abstract = ""
+    cookie_text = (
+        "We use essential cookies to make sure the site can function and we also use "
+        "optional cookies for advertising and analytics across the website."
+    )
+    monkeypatch.setattr(
+        "papervault.library.fetch._fetch_abstract_by_doi_3state",
+        lambda doi: ("ok", cookie_text),
+    )
+    status, ab = await reconcile._abstract_probe(lib, p)
+    assert status == "miss"
+    assert ab == ""
+
+
+@pytest.mark.asyncio
+async def test_reconcile_skips_trim_memory_when_idle_and_runs_when_active(
+    tmp_path, metadata_sweeps, monkeypatch
+):
+    lib = Library(tmp_path)
+    _mk(lib, "Done2024", "metadata_only")
+    trims = []
+    monkeypatch.setattr(reconcile.concurrency, "trim_process_memory", lambda: trims.append(1) or True)
+
+    idle_counts = await reconcile_once(lib, _RecordingQueue(), _RecordingQueue())
+    assert idle_counts["download"] == 0
+    assert trims == [], "idle reconcile sweep must not trigger GIL-blocking gc.collect()"
+
+    _mk(lib, "NeedsDl2024", "pending")
+    active_counts = await reconcile_once(lib, _RecordingQueue(), _RecordingQueue())
+    assert active_counts["download"] == 1
+    assert trims == [1]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_routing_and_path_backfill_run_disk_stats_off_loop(
+    tmp_path, metadata_sweeps, monkeypatch
+):
+    import threading
+
+    lib = Library(tmp_path)
+    _mk(lib, "OffLoop2024", "ok", pdf=True, md=True)
+    loop_thread = threading.get_ident()
+    classify_threads = []
+    stat_threads = []
+
+    orig_classify = reconcile.classify
+    orig_has_extract = lib.has_extract
+
+    def spy_classify(paper, library):
+        classify_threads.append(threading.get_ident())
+        return orig_classify(paper, library)
+
+    def spy_has_extract(key, fmt="md"):
+        stat_threads.append(threading.get_ident())
+        return orig_has_extract(key, fmt)
+
+    monkeypatch.setattr(reconcile, "classify", spy_classify)
+    monkeypatch.setattr(lib, "has_extract", spy_has_extract)
+
+    await reconcile_once(lib, _RecordingQueue(), _RecordingQueue())
+    assert classify_threads and loop_thread not in classify_threads
+    assert stat_threads and loop_thread not in stat_threads
+
+
 @pytest.fixture
 def metadata_sweeps(monkeypatch):
     """Keep routing fixtures with synthetic DOIs off live metadata APIs."""

@@ -8,7 +8,7 @@ import requests
 
 from ..models import DOWNLOAD_STATUS_OK, Paper
 from ..store import Library
-from ._shared import _gate_firecrawl_md, _strip_frontmatter
+from ._shared import _gate_firecrawl_md, _paywall_preview_marker, _strip_frontmatter
 
 _FIRECRAWL_REG_LOCK = threading.Lock()
 
@@ -200,6 +200,17 @@ def _try_firecrawl_text_fallback(paper: Paper, library: Library) -> bool:
                           "key": paper.key, "url": target_url,
                           "marker": marker, "len": len(md)})
             return False
+
+    # Deterministic paywall-preview guard: publisher landing pages (especially
+    # Springer/Nature) often render 30-50 KB of cookie banner + abstract + full
+    # reference list with zero article body, which can slip past length checks
+    # and occasionally fool an LLM completeness judge.
+    preview_marker = _paywall_preview_marker(md)
+    if preview_marker is not None:
+        library.log({"event": "firecrawl_paywall_preview_detected",
+                     "key": paper.key, "url": target_url,
+                     "marker": preview_marker, "len": len(md)})
+        return False
 
     from datetime import datetime, timezone, timedelta
     fetched_at = datetime.now(

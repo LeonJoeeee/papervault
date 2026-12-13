@@ -103,7 +103,7 @@ from its role (`<model>[@<modifier>][,<fallback>...]`). Defaults are:
 | --- | --- | --- |
 | Graph extraction/merge | `glm-5.4@max,relay-glm-5.4@max,gpt-6.1-terra@high` | `PAPERVAULT_LLM_BUILD` |
 | Query keyword extraction | `glm-5.3-flash@low,gpt-6.1-terra@low` | `PAPERVAULT_LLM_KEYWORD` |
-| Answer synthesis | `gpt-6.2-astra@xhigh` | `PAPERVAULT_LLM_SYNTH` |
+| Answer synthesis | `gpt-6.3-astra@xhigh` | `PAPERVAULT_LLM_SYNTH` |
 | Extract clarity/completeness gates | `glm-5.3-flash@high,gpt-6.1-terra@medium` | `PAPERVAULT_LLM_GATE` |
 | PDF metadata verification | `glm-5.3-flash@low,gpt-6.1-terra@low` | `PAPERVAULT_LLM_VERIFY` |
 | Library search intent | `gpt-6.1-terra@high` | `PAPERVAULT_LLM_INTENT` |
@@ -117,7 +117,7 @@ catalog (after stripping an optional `openai/` prefix):
   (`@none`, `@nothinking`, `@thinking`, and `@xhigh` raise `ValueError`).
 - Other `glm-*`, `relay-glm-*` (always-on thinking): bare or `@low`, `@high`, `@max`
   (`@none`, `@nothinking`, `@thinking`, `@medium`, and `@xhigh` raise `ValueError`).
-- `gpt-6.2-astra*`, `gpt-6.2-sol*`, `gpt-6-astra*`, `gpt-6.1-sol*` (always-on Codex):
+- `gpt-6.3-astra*` (and legacy `gpt-6.2-astra*`, `gpt-6.2-sol*`, `gpt-6-astra*`, `gpt-6.1-sol*`; always-on Codex):
   bare or `@low`, `@medium`, `@high`, `@xhigh`, `@max` (`@none`, `@thinking`,
   and `@nothinking` raise `ValueError`).
 - `gpt-6.1-terra*`, `gpt-6-luna*` (disable-capable Codex): bare or `@none`,

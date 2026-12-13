@@ -956,6 +956,7 @@ async def test_max_tokens_omitted_by_default_and_forwarded_when_explicit(
 @pytest.mark.parametrize(
     "spec,expected_wire",
     [
+        ("gpt-6.3-astra@xhigh", {"model": "gpt-6.3-astra", "reasoning_effort": "xhigh"}),
         ("gpt-6.2-astra@xhigh", {"model": "gpt-6.2-astra", "reasoning_effort": "xhigh"}),
         ("gpt-6-astra@xhigh", {"model": "gpt-6-astra", "reasoning_effort": "xhigh"}),
         ("gpt-6.1-terra@high", {"model": "gpt-6.1-terra", "reasoning_effort": "high"}),

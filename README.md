@@ -86,7 +86,7 @@ Every text LLM call selects one of nine roles via `PAPERVAULT_LLM_<ROLE>`
 Modifiers are validated per model family against the transparent LLM Gateway
 catalog: `glm-5.4*`/`relay-glm-5.4*` accept bare or `@low|@medium|@high|@max` and other
 `glm-*`/`relay-glm-*` accept bare or `@low|@high|@max`
-(always-on thinking); `gpt-6.2-astra*`/`gpt-6.2-sol*`/`gpt-6-astra*`/`gpt-6.1-sol*`
+(always-on thinking); `gpt-6.3-astra*` (and legacy `gpt-6.2-astra*`/`gpt-6.2-sol*`/`gpt-6-astra*`/`gpt-6.1-sol*`)
 accept bare or `@low..@max`; `gpt-6.1-terra*`/`gpt-6-luna*` accept bare or
 `@none..@max`; `deepseek-v4*`/`deepseek-flash*`/`relay-deepseek-*` accept bare,
 `@low|@high|@max`, or `@nothinking` (`@none`); `mimo-v2.6-*`/`relay-mimo-v2.6-*`
@@ -118,7 +118,7 @@ bypasses role selection for that call.
 | S2 knowledge build: entity/relation extraction and merge summaries | `build` | `glm-5.4@max,relay-glm-5.4@max,gpt-6.1-terra@high` |
 | S2 query high/low-level keyword extraction when not supplied by decomposition | `keyword` | `glm-5.3-flash@low,gpt-6.1-terra@low` |
 | S2 multiquery decomposition and source-count/fan-out planning, including eval | `decompose` | `glm-5.3-flash@high,gpt-6.1-terra@high` |
-| S2 evidence-grounded answer synthesis, including eval | `synth` | `gpt-6.2-astra@xhigh` |
+| S2 evidence-grounded answer synthesis, including eval | `synth` | `gpt-6.3-astra@xhigh` |
 | Evaluation answer and refusal judgments | `eval_judge` | `glm-5.4@max,relay-glm-5.4@max` |
 
 Embedding (BGE-M3), reranking and OCR use their existing local/service paths and

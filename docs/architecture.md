@@ -174,7 +174,7 @@ handle.
 | S2 build entity/relation extraction and merge summaries | `build` | `glm-5.4@max,relay-glm-5.4@max,gpt-6.1-terra@high` |
 | S2 query high/low-level keyword extraction when needed | `keyword` | `glm-5.3-flash@low,gpt-6.1-terra@low` |
 | S2 multiquery decomposition and source-count/fan-out planning (production/eval) | `decompose` | `glm-5.3-flash@high,gpt-6.1-terra@high` |
-| S2 evidence-grounded synthesis (production/eval) | `synth` | `gpt-6.2-astra@xhigh` |
+| S2 evidence-grounded synthesis (production/eval) | `synth` | `gpt-6.3-astra@xhigh` |
 | Evaluation answer/refusal scoring | `eval_judge` | `glm-5.4@max,relay-glm-5.4@max` |
 
 Planner, gate, verification and decomposition prompts include concrete calibration

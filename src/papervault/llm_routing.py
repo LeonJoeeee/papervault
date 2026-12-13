@@ -29,7 +29,7 @@ _GLM_MEDIUM_CAPABLE_PREFIXES = ("glm-5.4", "relay-glm-5.4")
 _GLM_MEDIUM_CAPABLE_EFFORTS = frozenset({"low", "medium", "high", "max"})
 _GLM_PREFIXES = ("glm-", "relay-glm-")
 _GLM_EFFORTS = frozenset({"low", "high", "max"})
-_CODEX_ALWAYS_ON_PREFIXES = ("gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol")
+_CODEX_ALWAYS_ON_PREFIXES = ("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol")
 _CODEX_ALWAYS_ON_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 _CODEX_DISABLE_CAPABLE_PREFIXES = ("gpt-6.1-terra", "gpt-6-luna")
 _CODEX_DISABLE_CAPABLE_EFFORTS = frozenset(EFFORTS)
@@ -41,7 +41,7 @@ _DEFAULT_ROUTES: dict[str, str] = {
     "intent": "gpt-6.1-terra@high",
     "build": "glm-5.4@max,relay-glm-5.4@max,gpt-6.1-terra@high",
     "keyword": "glm-5.3-flash@low,gpt-6.1-terra@low",
-    "synth": "gpt-6.2-astra@xhigh",
+    "synth": "gpt-6.3-astra@xhigh",
     "gate": "glm-5.3-flash@high,gpt-6.1-terra@medium",
     "verify": "glm-5.3-flash@low,gpt-6.1-terra@low",
     "judge": "glm-5.3-flash@high,gpt-6.1-terra@medium",

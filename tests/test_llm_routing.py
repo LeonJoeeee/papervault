@@ -25,7 +25,7 @@ ROLE_DEFAULTS = [
     ("intent", "gpt-6.1-terra@high"),
     ("build", "glm-5.4@max,relay-glm-5.4@max,gpt-6.1-terra@high"),
     ("keyword", "glm-5.3-flash@low,gpt-6.1-terra@low"),
-    ("synth", "gpt-6.2-astra@xhigh"),
+    ("synth", "gpt-6.3-astra@xhigh"),
     ("gate", "glm-5.3-flash@high,gpt-6.1-terra@medium"),
     ("verify", "glm-5.3-flash@low,gpt-6.1-terra@low"),
     ("judge", "glm-5.3-flash@high,gpt-6.1-terra@medium"),
@@ -73,7 +73,7 @@ def test_agreed_role_default_and_round_trip(role, want):
 
 def test_role_default_target_objects():
     assert parse_targets(route("synth")) == (
-        ModelTarget("gpt-6.2-astra", reasoning_effort="xhigh"),
+        ModelTarget("gpt-6.3-astra", reasoning_effort="xhigh"),
     )
     assert parse_targets(route("intent")) == (
         ModelTarget("gpt-6.1-terra", reasoning_effort="high"),
@@ -155,8 +155,10 @@ def test_glm_and_relay_glm_modifier_rules_and_wire_kwargs():
 
 
 def test_codex_family_modifier_rules_and_wire_kwargs():
-    # Always-on Codex models (gpt-6.2-astra*, gpt-6.2-sol*, gpt-6-astra*, gpt-6.1-sol*): bare or @low..@max.
+    # Always-on Codex models (gpt-6.3-astra* and legacy gpt-6.2-astra*, gpt-6.2-sol*, gpt-6-astra*, gpt-6.1-sol*): bare or @low..@max.
     for raw_model, want_model in (
+        ("gpt-6.3-astra", "gpt-6.3-astra"),
+        ("openai/GPT-6.3-Astra", "GPT-6.3-Astra"),
         ("gpt-6.2-astra", "gpt-6.2-astra"),
         ("gpt-6.2-sol", "gpt-6.2-sol"),
         ("openai/GPT-6.2-Astra", "GPT-6.2-Astra"),
@@ -343,6 +345,10 @@ def test_arbitrary_openai_compatible_modifier_rules_and_canonical_formatting():
         "relay-glm-5.3@xhigh",
         "openai/GLM-5.3-Flash@medium",
         # Codex always-on rejections: @none, @thinking, @nothinking, unknown
+        "gpt-6.3-astra@none",
+        "gpt-6.3-astra@thinking",
+        "gpt-6.3-astra@nothinking",
+        "gpt-6.3-astra@bogus",
         "gpt-6.2-astra@none",
         "gpt-6.2-astra@thinking",
         "gpt-6.2-astra@nothinking",
@@ -554,7 +560,7 @@ def test_doctor_accepts_concrete_route_defaults(tmp_path, monkeypatch, capsys):
     assert report.failures == 0
     output = capsys.readouterr().out
     assert "build=glm-5.4@max,relay-glm-5.4@max,gpt-6.1-terra@high" in output
-    assert "synth=gpt-6.2-astra@xhigh" in output
+    assert "synth=gpt-6.3-astra@xhigh" in output
     assert "keyword=glm-5.3-flash@low,gpt-6.1-terra@low" in output
     assert "judge=glm-5.3-flash@high,gpt-6.1-terra@medium" in output
     assert "gate=glm-5.3-flash@high,gpt-6.1-terra@medium" in output

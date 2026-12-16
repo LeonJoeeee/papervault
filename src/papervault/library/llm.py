@@ -15,6 +15,7 @@ KS — a JSON array of ``{model, api_key, base_url}`` groups. Each ``.call()``:
 If the key file is missing/broken it falls back to the old ``XIAOMI_API_KEY*`` env.
 """
 
+import atexit
 import contextlib
 import contextvars
 import json
@@ -28,6 +29,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
+from openai import APIConnectionError, APITimeoutError, OpenAI
+
 from papervault import config
 from papervault.llm_routing import (
     ModelTarget,
@@ -38,7 +42,7 @@ from papervault.llm_routing import (
     is_model_unavailable_error,
     is_quota_exhaustion_error,
     is_upstream_auth_expired_error,
-    litellm_wire_kwargs,
+    openai_wire_kwargs,
     parse_targets,
     record_model_cooldown,
     route,
@@ -86,26 +90,49 @@ def _disclosed(value):
     return value.strip()[:256] if isinstance(value, str) and value.strip() else "unknown"
 
 
-class _DisclosureStream:
-    """Read response fields before LiteLLM replaces model with a routing label."""
+def _bare_model(model: str) -> str:
+    """Strip any legacy ``openai/`` litellm provider prefix for the raw OpenAI SDK."""
+    if not model:
+        return model
+    return model[7:] if model.lower().startswith("openai/") else model
 
-    def __init__(self, source, disclosure):
-        self.source = source
-        self.disclosure = disclosure
 
-    def __iter__(self):
-        return self
+_sdk_clients: dict[tuple[str | None, str | None], OpenAI] = {}
+_sdk_clients_lock = threading.Lock()
 
-    def __next__(self):
-        chunk = next(self.source)
-        for name in ("model", "provider"):
-            value = chunk.get(name) if isinstance(chunk, dict) else getattr(chunk, name, None)
-            if _disclosed(value) != "unknown":
-                self.disclosure[name] = _disclosed(value)
-        return chunk
 
-    def __getattr__(self, name):
-        return getattr(self.source, name)
+def _get_openai_client(base_url: str | None, api_key: str | None) -> OpenAI:
+    """Return a pooled synchronous OpenAI SDK client (zero litellm thread-pool overhead)."""
+    cache_key = (base_url, api_key)
+    with _sdk_clients_lock:
+        client = _sdk_clients.get(cache_key)
+        if client is None:
+            client = OpenAI(
+                api_key=api_key,
+                base_url=base_url,
+                timeout=_CLIENT_TIMEOUT_S,
+                max_retries=0,
+            )
+            _sdk_clients[cache_key] = client
+        return client
+
+
+def _close_sdk_clients() -> None:
+    with _sdk_clients_lock:
+        clients = list(_sdk_clients.values())
+        _sdk_clients.clear()
+    for client in clients:
+        with contextlib.suppress(Exception):
+            client.close()
+
+
+atexit.register(_close_sdk_clients)
+
+
+def _sdk_create_stream(*, base_url: str | None = None, api_key: str | None = None, **call_kwargs):
+    """Open a raw streaming chat completion via the pooled OpenAI SDK client."""
+    client = _get_openai_client(base_url, api_key)
+    return client.chat.completions.create(**call_kwargs)
 
 
 class StreamTruncated(RuntimeError):
@@ -113,9 +140,7 @@ class StreamTruncated(RuntimeError):
 
 
 def _close_stream(stream):
-    # LiteLLM's wrapper has no synchronous close; its underlying SDK stream does.
-    target = getattr(stream, "completion_stream", stream)
-    close = getattr(target, "close", None)
+    close = getattr(stream, "close", None)
     if close is not None:
         with contextlib.suppress(Exception):
             close()
@@ -129,25 +154,25 @@ def _open_stream(kwargs):
     and ``_CLIENT_TIMEOUT_S`` governs. An abandoned read closes its late stream itself
     so no executor shutdown can block the timeout or the retry.
     """
-    import litellm
-
     ready = Future()
 
     def open_first():
         stream = None
         try:
-            stream = litellm.completion(**kwargs)
-            if hasattr(stream, "completion_stream"):
-                # CustomStreamWrapper synthesizes chunk.model from the requested
-                # route and custom_llm_provider from transport configuration.
-                # Neither field proves what the endpoint actually served.
-                disclosure = {}
-                stream._papervault_response_disclosure = disclosure
-                source = stream.completion_stream
-                if source is not None and hasattr(source, "__next__"):
-                    stream.completion_stream = _DisclosureStream(source, disclosure)
+            stream = _sdk_create_stream(**kwargs)
             iterator = iter(stream)
-            first = next(iterator, None)
+            try:
+                first = next(iterator, None)
+            except Exception as exc:  # noqa: BLE001 — normalize first-event SSE/read errors
+                code = _error_code(exc)
+                if (
+                    isinstance(exc, (TimeoutError, APITimeoutError, StreamTruncated))
+                    or (code is not None and 400 <= code < 500 and code not in {408, 429})
+                ):
+                    raise
+                raise StreamTruncated(
+                    f"stream broke before first chunk ({type(exc).__name__})"
+                ) from exc
         except BaseException as exc:
             _close_stream(stream)
             with contextlib.suppress(InvalidStateError):
@@ -185,6 +210,9 @@ def _create_completion(**kwargs):
     """Join answer deltas and usage, rejecting an EOF without a provider finish."""
     if kwargs.get("max_tokens") is None:
         kwargs.pop("max_tokens", None)
+    kwargs.pop("num_retries", None)
+    if "model" in kwargs and isinstance(kwargs["model"], str):
+        kwargs["model"] = _bare_model(kwargs["model"])
     req_timeout = kwargs.pop("timeout", None)
     effective_timeout = (
         float(req_timeout)
@@ -198,20 +226,18 @@ def _create_completion(**kwargs):
     )
     stream, iterator, chunk = _open_stream({
         **kwargs, "stream": True, "stream_options": {"include_usage": True},
-        "num_retries": 0, "timeout": effective_timeout,
+        "timeout": effective_timeout,
     })
     parts = []
     usage = None
     finish = None
     model = provider = "unknown"
-    disclosure = getattr(stream, "_papervault_response_disclosure", None)
     try:
         while chunk is not None:
-            if disclosure is None:
-                if _disclosed(getattr(chunk, "model", None)) != "unknown":
-                    model = _disclosed(chunk.model)
-                if _disclosed(getattr(chunk, "provider", None)) != "unknown":
-                    provider = _disclosed(chunk.provider)
+            if _disclosed(getattr(chunk, "model", None)) != "unknown":
+                model = _disclosed(chunk.model)
+            if _disclosed(getattr(chunk, "provider", None)) != "unknown":
+                provider = _disclosed(chunk.provider)
             if getattr(chunk, "usage", None) is not None:
                 usage = chunk.usage
             for choice in getattr(chunk, "choices", None) or []:
@@ -221,9 +247,7 @@ def _create_completion(**kwargs):
                 if piece:
                     parts.append(piece)
                 reason = getattr(choice, "finish_reason", None)
-                # CustomStreamWrapper invents stop at EOF. Only its received marker
-                # proves the provider finished; raw SDK iterators use the chunk.
-                if reason and getattr(stream, "received_finish_reason", reason):
+                if reason:
                     finish = reason
             if stream_deadline is not None and time.monotonic() >= stream_deadline and finish is None:
                 raise TimeoutError(f"stream exceeded timeout of {effective_timeout:g}s")
@@ -242,9 +266,6 @@ def _create_completion(**kwargs):
         _close_stream(stream)
     if finish is None:
         raise StreamTruncated(f"stream ended without a provider finish after {len(parts)} pieces")
-    if disclosure is not None:
-        model = disclosure.get("model", "unknown")
-        provider = disclosure.get("provider", "unknown")
     return SimpleNamespace(
         choices=[SimpleNamespace(message=SimpleNamespace(content="".join(parts)),
                                  finish_reason=finish)], usage=usage,
@@ -253,21 +274,23 @@ def _create_completion(**kwargs):
 
 
 def _is_transient(exc):
-    import httpx
-    import litellm
-
     code = _error_code(exc)
     if code is not None:
         return code in {408, 429} or 500 <= code <= 599
-    return isinstance(exc, (StreamTruncated, TimeoutError, litellm.Timeout,
-                            litellm.APIConnectionError, httpx.TransportError))
+    return isinstance(
+        exc,
+        (
+            StreamTruncated,
+            TimeoutError,
+            APITimeoutError,
+            APIConnectionError,
+            httpx.TimeoutException,
+            httpx.TransportError,
+        ),
+    )
 
 
 def _is_failover_eligible(exc: Exception) -> bool:
-    import httpx
-    import litellm
-    from openai import APITimeoutError
-
     code = _error_code(exc)
     if (
         is_quota_exhaustion_error(exc, code)
@@ -283,38 +306,21 @@ def _is_failover_eligible(exc: Exception) -> bool:
             StreamTruncated,
             TimeoutError,
             APITimeoutError,
-            litellm.Timeout,
-            litellm.APIConnectionError,
+            APIConnectionError,
             httpx.TimeoutException,
             httpx.TransportError,
         ),
     )
 
 
-def _litellm_model(model: str) -> str:
-    """litellm needs a provider prefix to route a custom OpenAI-compatible endpoint.
-    Bare model names get an ``openai/`` prefix; anything already prefixed is left as-is."""
-    if not model:
-        return model
-    return model if "/" in model else f"openai/{model}"
-
-
 class LLM:
-    """Thin litellm-backed chat client (replaces the old ``crewai.LLM`` wrapper).
+    """Thin native OpenAI-SDK chat client for the library plane.
 
-    pl only ever used ``crewai.LLM`` as a ``litellm.completion`` shim — never the
-    Agent / Crew / Task framework — so crewai was pure dependency weight (and it
-    hard-pinned ``json-repair==0.25.2``, blocking MinerU's ``>=0.46.2``). This
-    class reproduces the EXACT surface the :class:`KeyPool` + gateway path depend
-    on: construct with ``LLM(model=, base_url=, api_key=, max_tokens=,
-    num_retries=)`` and ``.call(messages) -> str``.
-
-    litellm raises typed exceptions that carry ``.status_code`` (e.g.
-    ``AuthenticationError`` → 401), so the pool's 401/403 auto-disable + transient
-    (429/5xx/timeout) failover in :meth:`KeyPool.call` are byte-unchanged.
-    Calls stream internally; multi-target routes fail over immediately on transient
-    primary errors with process-local cooldown, and single/final targets retry
-    transient failures once within a retry admission budget.
+    Replaces the legacy ``litellm.completion`` wrapper (whose import instantiated
+    a permanent 100-worker ``ThreadPoolExecutor``). Uses pooled ``openai.OpenAI``
+    clients directly with ``max_retries=0``, matching ``knowledge.store.llm``'s
+    wire contract (``openai_wire_kwargs``), response disclosure, streaming join,
+    and per-target cooldown failover.
     """
 
     def __init__(self, model, *, base_url=None, api_key=None, max_tokens=None,
@@ -386,10 +392,11 @@ class LLM:
 
         mt_kw = {"max_tokens": self.max_tokens} if self.max_tokens is not None else {}
         if self.targets is None:
+            bare_model = _bare_model(self.model)
             for attempt in range(2):
                 try:
                     resp = _create_completion(
-                        model=self.model, messages=messages, base_url=self.base_url,
+                        model=bare_model, messages=messages, base_url=self.base_url,
                         api_key=self.api_key, **mt_kw, **_timeout_kw(),
                     )
                     break
@@ -402,16 +409,14 @@ class LLM:
                     logger.warning("library transient failure (%s); retrying once in %.1fs "
                                    "(%.1fs budget left)", type(exc).__name__, delay, remaining)
                     time.sleep(delay)
-            # Bare model name (strip the litellm provider prefix) so pl and ks lines
-            # aggregate under one label in per-model roll-ups.
-            log_usage(logger, "pl", self.model.rsplit("/", 1)[-1], time.monotonic() - t0, resp)
+            log_usage(logger, "pl", bare_model, time.monotonic() - t0, resp)
             return resp, attempt > 0
 
         for target_idx, target in enumerate(self.targets):
             is_final = target_idx == len(self.targets) - 1
             if not is_final and is_model_cooled_down(target.model, now=time.monotonic()):
                 continue
-            wire = litellm_wire_kwargs(target)
+            wire = openai_wire_kwargs(target)
             if not is_final:
                 try:
                     resp = _create_completion(
@@ -477,7 +482,7 @@ def _optional_int_env(name: str) -> int | None:
 
 # Omit max_tokens by default (None) unless PAPERVAULT_LIB_MAX_TOKENS is explicitly set.
 _DEFAULT_MAX_TOKENS: int | None = _optional_int_env("PAPERVAULT_LIB_MAX_TOKENS")
-_DEFAULT_MODEL = litellm_wire_kwargs(parse_targets(route("judge"))[0])["model"]
+_DEFAULT_MODEL = openai_wire_kwargs(parse_targets(route("judge"))[0])["model"]
 _DEFAULT_BASE = config.LLM_BASE_URL
 _KEYS_FILE = config.LLM_KEYS_FILE
 
@@ -571,7 +576,7 @@ class KeyPool:
     def _client(self, g: dict) -> LLM:
         with self._lock:
             if self._targets is not None:
-                wire_model = litellm_wire_kwargs(self._targets[0])["model"]
+                wire_model = openai_wire_kwargs(self._targets[0])["model"]
                 key = (wire_model, g["base_url"], g["api_key"], self._targets)
                 c = self._clients.get(key)
                 if c is None:
@@ -666,7 +671,7 @@ def _get_llm_via_gateway(mt: int | None, spec: str, targets: tuple[ModelTarget, 
     ``(max_tokens, spec, base_url)``. ``num_retries=0`` avoids hidden SDK retry stacking."""
     base = config.GATEWAY_URL
     key = config.GATEWAY_KEY
-    wire_model = litellm_wire_kwargs(targets[0])["model"]
+    wire_model = openai_wire_kwargs(targets[0])["model"]
     cache_key = (mt, spec, base)
     with _gw_lock:
         c = _gw_llms.get(cache_key)

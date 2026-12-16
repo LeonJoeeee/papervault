@@ -2,9 +2,7 @@
 
 import asyncio
 import json
-import os
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -14,23 +12,14 @@ from papervault.library.services.registration import ServingTrace
 
 
 @pytest.mark.parametrize("disclosed_model,expected", [("actual-v4", "actual-v4"), (None, "unknown")])
-def test_litellm_routing_normalization_cannot_become_served_model(monkeypatch, disclosed_model, expected):
-    with patch.dict(os.environ, {"LITELLM_MODE": "PRODUCTION"}):
-        import litellm
+def test_response_model_disclosure_never_falls_back_to_requested_route(monkeypatch, disclosed_model, expected):
     from openai.types.chat import ChatCompletionChunk
 
     chunk = ChatCompletionChunk(
         id="receipt", model=disclosed_model or "", created=0, object="chat.completion.chunk",
         choices=[{"index": 0, "delta": {"content": "{}"}, "finish_reason": "stop"}],
     )
-    logging_obj = MagicMock()
-    logging_obj.model_call_details = {"litellm_params": {}}
-    logging_obj.messages = [{"role": "user", "content": "ping"}]
-    logging_obj.optional_params = {}
-    stream = litellm.CustomStreamWrapper(
-        iter([chunk]), "configured-standard", logging_obj, custom_llm_provider="openai",
-    )
-    monkeypatch.setattr(litellm, "completion", lambda **kwargs: stream)
+    monkeypatch.setattr(transport, "_sdk_create_stream", lambda **kwargs: iter([chunk]))
     observations = []
     with transport.observe_llm_calls(observations.append):
         assert transport.LLM("openai/standard").call("ping") == "{}"

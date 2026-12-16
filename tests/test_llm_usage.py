@@ -47,17 +47,15 @@ def test_partial_usage_mixes_values_and_gaps(caplog):
 def test_library_call_site_wired(caplog, monkeypatch):
     # Wiring regression guard (review nit 4): LLM.call must emit an LLMTOK line
     # with the bare (prefix-stripped) model label.
-    import litellm
-
-    from papervault.library.llm import LLM
+    from papervault.library import llm as L
 
     fake_resp = SimpleNamespace(
         choices=[SimpleNamespace(index=0, delta=SimpleNamespace(content="hi"),
                                  finish_reason="stop")],
         usage=SimpleNamespace(prompt_tokens=7, completion_tokens=3, total_tokens=10),
     )
-    monkeypatch.setattr(litellm, "completion", lambda **kw: iter([fake_resp]))
-    client = LLM("openai/mimo-v2.5-pro")
+    monkeypatch.setattr(L, "_sdk_create_stream", lambda **kw: iter([fake_resp]))
+    client = L.LLM("openai/mimo-v2.5-pro")
     with caplog.at_level(logging.INFO, logger="papervault.library.llm"):
         out = client.call("ping")
     assert out == "hi"

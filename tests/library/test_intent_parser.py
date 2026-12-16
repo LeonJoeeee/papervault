@@ -397,7 +397,7 @@ def test_intent_default_client_uses_its_dedicated_route(monkeypatch, override):
 
     monkeypatch.setattr(llm, "get_llm", get_client)
     assert parse_intent("solar modulation")["search_terms"] == ["solar modulation"]
-    assert requested == [override or "gpt-6.1-terra@high"]
+    assert requested == [override or "gpt-6.1-terra@high,relay-gpt-6.1-terra@high"]
 
 
 def test_injected_intent_client_bypasses_route_resolution(monkeypatch):

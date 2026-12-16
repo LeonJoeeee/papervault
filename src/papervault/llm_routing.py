@@ -29,24 +29,31 @@ _GLM_MEDIUM_CAPABLE_PREFIXES = ("glm-5.4", "relay-glm-5.4")
 _GLM_MEDIUM_CAPABLE_EFFORTS = frozenset({"low", "medium", "high", "max"})
 _GLM_PREFIXES = ("glm-", "relay-glm-")
 _GLM_EFFORTS = frozenset({"low", "high", "max"})
-_CODEX_ALWAYS_ON_PREFIXES = ("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol")
+_CODEX_ALWAYS_ON_PREFIXES = (
+    "gpt-6.3-astra",
+    "relay-gpt-6.3-astra",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6-astra",
+    "gpt-6.1-sol",
+)
 _CODEX_ALWAYS_ON_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
-_CODEX_DISABLE_CAPABLE_PREFIXES = ("gpt-6.1-terra", "gpt-6-luna")
+_CODEX_DISABLE_CAPABLE_PREFIXES = ("gpt-6.1-terra", "relay-gpt-6.1-terra", "gpt-6-luna")
 _CODEX_DISABLE_CAPABLE_EFFORTS = frozenset(EFFORTS)
 _DEEPSEEK_GATEWAY_PREFIXES = ("deepseek-v4", "deepseek-flash", "relay-deepseek-")
 _DEEPSEEK_EFFORTS = frozenset({"low", "high", "max"})
 _MIMO_GATEWAY_PREFIXES = ("mimo-v2.6-", "relay-mimo-v2.6-")
 
 _DEFAULT_ROUTES: dict[str, str] = {
-    "intent": "gpt-6.1-terra@high",
-    "build": "glm-5.4@max,relay-glm-5.4@max,gpt-6.1-terra@high",
-    "keyword": "glm-5.3-flash@low,gpt-6.1-terra@low",
-    "synth": "gpt-6.3-astra@xhigh",
-    "gate": "glm-5.3-flash@high,gpt-6.1-terra@medium",
-    "verify": "glm-5.3-flash@low,gpt-6.1-terra@low",
-    "judge": "glm-5.3-flash@high,gpt-6.1-terra@medium",
-    "decompose": "glm-5.3-flash@high,gpt-6.1-terra@high",
-    "eval_judge": "glm-5.4@max,relay-glm-5.4@max",
+    "intent": "gpt-6.1-terra@high,relay-gpt-6.1-terra@high",
+    "build": "glm-5.4@max,gpt-6.1-terra@high,relay-gpt-6.1-terra@high",
+    "keyword": "glm-5.3-flash@low,gpt-6.1-terra@low,relay-gpt-6.1-terra@low",
+    "synth": "gpt-6.3-astra@xhigh,relay-gpt-6.3-astra@xhigh",
+    "gate": "glm-5.3-flash@high,gpt-6.1-terra@medium,relay-gpt-6.1-terra@medium",
+    "verify": "glm-5.3-flash@low,gpt-6.1-terra@low,relay-gpt-6.1-terra@low",
+    "judge": "glm-5.3-flash@high,gpt-6.1-terra@medium,relay-gpt-6.1-terra@medium",
+    "decompose": "glm-5.3-flash@high,gpt-6.1-terra@high,relay-gpt-6.1-terra@high",
+    "eval_judge": "glm-5.4@max",
 }
 ROLES = tuple(_DEFAULT_ROUTES)
 
@@ -457,8 +464,48 @@ def is_upstream_auth_expired_error(exc: BaseException, code: int | None = None) 
     return any(tok in haystack for tok in _UPSTREAM_AUTH_EXPIRED_SUBSTRINGS)
 
 
+_MODEL_UNAVAILABLE_STATUS_CODES = frozenset({400, 404})
+_MODEL_UNAVAILABLE_SUBSTRINGS = (
+    "已被网关禁用",
+    "模型已禁用",
+    "模型已被禁用",
+    "model_not_found",
+    "invalid model name passed in",
+    "no healthy deployment",
+)
+_MODEL_DISABLED_RE = re.compile(r"\bmodel\b(?:(?!\.\s)[^\n]){0,80}\b(?:is|has been)\s+disabled\b")
+_MODEL_MISSING_RE = re.compile(r"\bmodel\b(?:(?!\.\s)[^\n]){0,80}\b(?:not found|does not exist)\b")
+
+
+def is_model_unavailable_error(exc: BaseException, code: int | None = None) -> bool:
+    """Return True iff ``exc`` indicates an upstream/gateway-disabled or retired model.
+
+    Targets HTTP ``400``/``404`` responses where a gateway or relay explicitly disables
+    or retires a model name (e.g. ``已被网关禁用``, ``Model <name> is disabled``,
+    ``Model not found``, ``The model '...' does not exist``, or LiteLLM's
+    ``Invalid model name passed in``) so multi-target routes can cool down the dead leg
+    and advance to the next target. Genuine request-validation ``400`` and credential
+    ``401``/``403`` failures return False and continue failing fast.
+    """
+    resolved = http_status_code(exc) if code is None else code
+    if resolved not in _MODEL_UNAVAILABLE_STATUS_CODES:
+        return False
+    haystack = _exception_error_text(exc)
+    if not haystack or "invalid proxy server" in haystack:
+        return False
+    return (
+        any(tok in haystack for tok in _MODEL_UNAVAILABLE_SUBSTRINGS)
+        or bool(_MODEL_DISABLED_RE.search(haystack))
+        or bool(_MODEL_MISSING_RE.search(haystack))
+    )
+
+
 def _is_openai_failover_eligible(exc: Exception, code: int | None) -> bool:
-    if is_quota_exhaustion_error(exc, code) or is_upstream_auth_expired_error(exc, code):
+    if (
+        is_quota_exhaustion_error(exc, code)
+        or is_upstream_auth_expired_error(exc, code)
+        or is_model_unavailable_error(exc, code)
+    ):
         return True
     if code is not None:
         return code in {408, 429} or 500 <= code <= 599
@@ -523,6 +570,7 @@ async def create_openai_chat_completion_with_fallback(
                 quota=(
                     is_quota_exhaustion_error(exc, code)
                     or is_upstream_auth_expired_error(exc, code)
+                    or is_model_unavailable_error(exc, code)
                 ),
             )
             fallback_model = targets[target_idx + 1].model

@@ -60,6 +60,7 @@ from papervault.llm_routing import (
     ModelTarget,
     clear_fallback_cooldowns as clear_fallback_cooldowns,
     is_model_cooled_down,
+    is_model_unavailable_error,
     is_quota_exhaustion_error,
     is_upstream_auth_expired_error,
     openai_wire_kwargs,
@@ -428,6 +429,7 @@ def _per_target_timeout(
     caller_timeout: float | None,
     deadline: float,
     budget_s: float | None = None,
+    call_deadline: float | None = None,
 ) -> float | None:
     """Bounded per-target timeout so a hung non-final tier raises APITimeoutError and fails over."""
     if n_targets <= 1:
@@ -435,13 +437,16 @@ def _per_target_timeout(
             return min(caller_timeout, _CLIENT_TIMEOUT)
         return None
     has_budget = budget_s is None or budget_s > 0
-    remaining = max(0.05, deadline - time.monotonic())
+    leg_deadline = call_deadline if call_deadline is not None else deadline
+    remaining = max(0.05, leg_deadline - time.monotonic())
+    non_final_share = 0.70 if n_targets == 2 else 0.45
+    rem_share = 0.70 if n_targets == 2 else 0.60
     if not is_final:
         if caller_timeout is not None:
-            cap = min(caller_timeout * 0.45, _CLIENT_TIMEOUT)
-            return min(cap, remaining * 0.6) if has_budget else cap
+            cap = min(caller_timeout * non_final_share, _CLIENT_TIMEOUT)
+            return min(cap, remaining * rem_share) if has_budget else cap
         if _GW_RETRY_BUDGET_S > 0:
-            return min(_GW_RETRY_BUDGET_S * 0.45, remaining * 0.6, _CLIENT_TIMEOUT)
+            return min(_GW_RETRY_BUDGET_S * non_final_share, remaining * rem_share, _CLIENT_TIMEOUT)
         return None
     if caller_timeout is not None:
         return min(remaining, _CLIENT_TIMEOUT) if has_budget else min(caller_timeout, _CLIENT_TIMEOUT)
@@ -484,9 +489,13 @@ def _error_code(exc: Exception) -> int | None:
 
 
 def _is_failover_eligible(exc: Exception) -> bool:
-    """True iff ``exc`` is a transient, quota-exhaustion, or upstream auth-expired error eligible for failover."""
+    """True iff ``exc`` is transient, quota-exhausted, OAuth-expired, or model-unavailable."""
     code = _error_code(exc)
-    if is_quota_exhaustion_error(exc, code) or is_upstream_auth_expired_error(exc, code):
+    if (
+        is_quota_exhaustion_error(exc, code)
+        or is_upstream_auth_expired_error(exc, code)
+        or is_model_unavailable_error(exc, code)
+    ):
         return True
     if code is not None:
         return code in _TRANSIENT_STATUSES or 500 <= code <= 599
@@ -724,6 +733,7 @@ class KeyPool:
             else _GW_RETRY_BUDGET_S
         )
         deadline = t_call + budget_s
+        call_deadline = (t_call + caller_timeout) if caller_timeout is not None else None
         max_rounds = _MAX_ROUNDS if retries is None else max(1, int(retries) + 1)
         for target_idx, target in enumerate(targets):
             is_final = target_idx == len(targets) - 1
@@ -747,6 +757,7 @@ class KeyPool:
                         caller_timeout=caller_timeout,
                         deadline=deadline,
                         budget_s=budget_s,
+                        call_deadline=call_deadline,
                     )
                     try:
                         client = self._client(g)
@@ -811,6 +822,7 @@ class KeyPool:
                         caller_timeout=caller_timeout,
                         deadline=deadline,
                         budget_s=budget_s,
+                        call_deadline=call_deadline,
                     )
                     try:
                         client = self._client(g)
@@ -899,6 +911,7 @@ class KeyPool:
             else _GW_RETRY_BUDGET_S
         )
         deadline = t_call + budget_s   # ABSOLUTE: spans every attempt and every backoff
+        call_deadline = (t_call + caller_timeout) if caller_timeout is not None else None
         for target_idx, target in enumerate(targets):
             is_final = target_idx == len(targets) - 1
             if not is_final and is_model_cooled_down(target.model, now=time.monotonic()):
@@ -917,6 +930,7 @@ class KeyPool:
                     caller_timeout=caller_timeout,
                     deadline=deadline,
                     budget_s=budget_s,
+                    call_deadline=call_deadline,
                 )
                 try:
                     client = self._gateway_client()
@@ -1019,6 +1033,7 @@ class KeyPool:
             quota=(
                 is_quota_exhaustion_error(e, code)
                 or is_upstream_auth_expired_error(e, code)
+                or is_model_unavailable_error(e, code)
             ),
         )
         remaining = deadline - now

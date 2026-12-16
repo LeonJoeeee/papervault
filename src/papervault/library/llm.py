@@ -35,6 +35,7 @@ from papervault.llm_routing import (
     format_targets,
     http_status_code,
     is_model_cooled_down,
+    is_model_unavailable_error,
     is_quota_exhaustion_error,
     is_upstream_auth_expired_error,
     litellm_wire_kwargs,
@@ -268,7 +269,11 @@ def _is_failover_eligible(exc: Exception) -> bool:
     from openai import APITimeoutError
 
     code = _error_code(exc)
-    if is_quota_exhaustion_error(exc, code) or is_upstream_auth_expired_error(exc, code):
+    if (
+        is_quota_exhaustion_error(exc, code)
+        or is_upstream_auth_expired_error(exc, code)
+        or is_model_unavailable_error(exc, code)
+    ):
         return True
     if code is not None:
         return code in {408, 429} or 500 <= code <= 599
@@ -360,7 +365,18 @@ class LLM:
             else None
         )
 
-        def _timeout_kw() -> dict:
+        def _timeout_kw(*, non_final: bool = False) -> dict:
+            if non_final and self.targets and len(self.targets) > 1:
+                share = 0.70 if len(self.targets) == 2 else 0.45
+                if call_deadline is not None:
+                    rem = call_deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError(f"LLM call budget of {float(timeout):g}s exhausted")
+                    cap = min(float(timeout) * share, _CLIENT_TIMEOUT_S)
+                    return {"timeout": min(cap, rem * share) if budget_s > 0 else min(cap, rem)}
+                if budget_s > 0:
+                    rem = max(0.05, deadline - time.monotonic())
+                    return {"timeout": min(budget_s * share, rem * share, _CLIENT_TIMEOUT_S)}
             if call_deadline is None:
                 return {}
             rem = call_deadline - time.monotonic()
@@ -400,7 +416,7 @@ class LLM:
                 try:
                     resp = _create_completion(
                         **wire, messages=messages, base_url=self.base_url,
-                        api_key=self.api_key, **mt_kw, **_timeout_kw(),
+                        api_key=self.api_key, **mt_kw, **_timeout_kw(non_final=True),
                     )
                     log_usage(logger, "pl", target.model, time.monotonic() - t0, resp)
                     return resp, target_idx > 0
@@ -415,6 +431,7 @@ class LLM:
                         quota=(
                             is_quota_exhaustion_error(exc, code)
                             or is_upstream_auth_expired_error(exc, code)
+                            or is_model_unavailable_error(exc, code)
                         ),
                     )
                     remaining = deadline - now

@@ -22,15 +22,15 @@ from papervault.llm_routing import (
 )
 
 ROLE_DEFAULTS = [
-    ("intent", "gpt-6.1-terra@high"),
-    ("build", "glm-5.4@max,relay-glm-5.4@max,gpt-6.1-terra@high"),
-    ("keyword", "glm-5.3-flash@low,gpt-6.1-terra@low"),
-    ("synth", "gpt-6.3-astra@xhigh"),
-    ("gate", "glm-5.3-flash@high,gpt-6.1-terra@medium"),
-    ("verify", "glm-5.3-flash@low,gpt-6.1-terra@low"),
-    ("judge", "glm-5.3-flash@high,gpt-6.1-terra@medium"),
-    ("decompose", "glm-5.3-flash@high,gpt-6.1-terra@high"),
-    ("eval_judge", "glm-5.4@max,relay-glm-5.4@max"),
+    ("intent", "gpt-6.1-terra@high,relay-gpt-6.1-terra@high"),
+    ("build", "glm-5.4@max,gpt-6.1-terra@high,relay-gpt-6.1-terra@high"),
+    ("keyword", "glm-5.3-flash@low,gpt-6.1-terra@low,relay-gpt-6.1-terra@low"),
+    ("synth", "gpt-6.3-astra@xhigh,relay-gpt-6.3-astra@xhigh"),
+    ("gate", "glm-5.3-flash@high,gpt-6.1-terra@medium,relay-gpt-6.1-terra@medium"),
+    ("verify", "glm-5.3-flash@low,gpt-6.1-terra@low,relay-gpt-6.1-terra@low"),
+    ("judge", "glm-5.3-flash@high,gpt-6.1-terra@medium,relay-gpt-6.1-terra@medium"),
+    ("decompose", "glm-5.3-flash@high,gpt-6.1-terra@high,relay-gpt-6.1-terra@high"),
+    ("eval_judge", "glm-5.4@max"),
 ]
 
 
@@ -74,32 +74,36 @@ def test_agreed_role_default_and_round_trip(role, want):
 def test_role_default_target_objects():
     assert parse_targets(route("synth")) == (
         ModelTarget("gpt-6.3-astra", reasoning_effort="xhigh"),
+        ModelTarget("relay-gpt-6.3-astra", reasoning_effort="xhigh"),
     )
     assert parse_targets(route("intent")) == (
         ModelTarget("gpt-6.1-terra", reasoning_effort="high"),
+        ModelTarget("relay-gpt-6.1-terra", reasoning_effort="high"),
     )
     for role in ("verify", "keyword"):
         assert parse_targets(route(role)) == (
             ModelTarget("glm-5.3-flash", reasoning_effort="low"),
             ModelTarget("gpt-6.1-terra", reasoning_effort="low"),
+            ModelTarget("relay-gpt-6.1-terra", reasoning_effort="low"),
         )
     for role in ("gate", "judge"):
         assert parse_targets(route(role)) == (
             ModelTarget("glm-5.3-flash", reasoning_effort="high"),
             ModelTarget("gpt-6.1-terra", reasoning_effort="medium"),
+            ModelTarget("relay-gpt-6.1-terra", reasoning_effort="medium"),
         )
     assert parse_targets(route("decompose")) == (
         ModelTarget("glm-5.3-flash", reasoning_effort="high"),
         ModelTarget("gpt-6.1-terra", reasoning_effort="high"),
+        ModelTarget("relay-gpt-6.1-terra", reasoning_effort="high"),
     )
     assert parse_targets(route("build")) == (
         ModelTarget("glm-5.4", reasoning_effort="max"),
-        ModelTarget("relay-glm-5.4", reasoning_effort="max"),
         ModelTarget("gpt-6.1-terra", reasoning_effort="high"),
+        ModelTarget("relay-gpt-6.1-terra", reasoning_effort="high"),
     )
     assert parse_targets(route("eval_judge")) == (
         ModelTarget("glm-5.4", reasoning_effort="max"),
-        ModelTarget("relay-glm-5.4", reasoning_effort="max"),
     )
 
 
@@ -155,10 +159,12 @@ def test_glm_and_relay_glm_modifier_rules_and_wire_kwargs():
 
 
 def test_codex_family_modifier_rules_and_wire_kwargs():
-    # Always-on Codex models (gpt-6.3-astra* and legacy gpt-6.2-astra*, gpt-6.2-sol*, gpt-6-astra*, gpt-6.1-sol*): bare or @low..@max.
+    # Always-on Codex/GPT models (gpt-6.3-astra*, relay-gpt-6.3-astra*, and legacy prefixes): bare or @low..@max.
     for raw_model, want_model in (
         ("gpt-6.3-astra", "gpt-6.3-astra"),
+        ("relay-gpt-6.3-astra", "relay-gpt-6.3-astra"),
         ("openai/GPT-6.3-Astra", "GPT-6.3-Astra"),
+        ("openai/Relay-GPT-6.3-Astra", "Relay-GPT-6.3-Astra"),
         ("gpt-6.2-astra", "gpt-6.2-astra"),
         ("gpt-6.2-sol", "gpt-6.2-sol"),
         ("openai/GPT-6.2-Astra", "GPT-6.2-Astra"),
@@ -174,11 +180,13 @@ def test_codex_family_modifier_rules_and_wire_kwargs():
             assert tiered == (ModelTarget(want_model, reasoning_effort=effort, thinking=None),)
             assert format_target(tiered[0]) == f"{want_model}@{effort}"
 
-    # Disable-capable Codex models (gpt-6.1-terra*, gpt-6-luna*): bare or @none..@max.
+    # Disable-capable Codex/GPT models (gpt-6.1-terra*, relay-gpt-6.1-terra*, gpt-6-luna*): bare or @none..@max.
     for raw_model, want_model in (
         ("gpt-6.1-terra", "gpt-6.1-terra"),
+        ("relay-gpt-6.1-terra", "relay-gpt-6.1-terra"),
         ("gpt-6-luna", "gpt-6-luna"),
         ("openai/GPT-6.1-Terra", "GPT-6.1-Terra"),
+        ("openai/Relay-GPT-6.1-Terra", "Relay-GPT-6.1-Terra"),
     ):
         bare = parse_targets(raw_model)
         assert bare == (ModelTarget(want_model, reasoning_effort=None, thinking=None),)
@@ -344,11 +352,15 @@ def test_arbitrary_openai_compatible_modifier_rules_and_canonical_formatting():
         "relay-glm-5.3@medium",
         "relay-glm-5.3@xhigh",
         "openai/GLM-5.3-Flash@medium",
-        # Codex always-on rejections: @none, @thinking, @nothinking, unknown
+        # Codex/GPT always-on rejections: @none, @thinking, @nothinking, unknown
         "gpt-6.3-astra@none",
         "gpt-6.3-astra@thinking",
         "gpt-6.3-astra@nothinking",
         "gpt-6.3-astra@bogus",
+        "relay-gpt-6.3-astra@none",
+        "relay-gpt-6.3-astra@thinking",
+        "relay-gpt-6.3-astra@nothinking",
+        "relay-gpt-6.3-astra@bogus",
         "gpt-6.2-astra@none",
         "gpt-6.2-astra@thinking",
         "gpt-6.2-astra@nothinking",
@@ -363,10 +375,13 @@ def test_arbitrary_openai_compatible_modifier_rules_and_canonical_formatting():
         "gpt-6.1-sol@none",
         "gpt-6.1-sol@thinking",
         "gpt-6.1-sol@nothinking",
-        # Codex disable-capable rejections: @thinking, @nothinking, unknown
+        # Codex/GPT disable-capable rejections: @thinking, @nothinking, unknown
         "gpt-6.1-terra@thinking",
         "gpt-6.1-terra@nothinking",
         "gpt-6.1-terra@bogus",
+        "relay-gpt-6.1-terra@thinking",
+        "relay-gpt-6.1-terra@nothinking",
+        "relay-gpt-6.1-terra@bogus",
         "gpt-6-luna@thinking",
         "gpt-6-luna@nothinking",
         # DeepSeek gateway rejections: @medium, @xhigh, @thinking, unknown
@@ -422,10 +437,10 @@ def test_retired_legacy_env_vars_ignored(monkeypatch):
         "MIMO_MODEL",
     ):
         monkeypatch.setenv(var, "legacy-ignored-model")
-    assert route("build") == "glm-5.4@max,relay-glm-5.4@max,gpt-6.1-terra@high"
-    assert route("keyword") == "glm-5.3-flash@low,gpt-6.1-terra@low"
-    assert route("verify") == "glm-5.3-flash@low,gpt-6.1-terra@low"
-    assert route("eval_judge") == "glm-5.4@max,relay-glm-5.4@max"
+    assert route("build") == "glm-5.4@max,gpt-6.1-terra@high,relay-gpt-6.1-terra@high"
+    assert route("keyword") == "glm-5.3-flash@low,gpt-6.1-terra@low,relay-gpt-6.1-terra@low"
+    assert route("verify") == "glm-5.3-flash@low,gpt-6.1-terra@low,relay-gpt-6.1-terra@low"
+    assert route("eval_judge") == "glm-5.4@max"
 
 
 def test_wire_kwargs_builders():
@@ -543,11 +558,21 @@ def test_library_get_llm_sends_litellm_wire_kwargs(
     }
     if want_extra_body is not None:
         expected["extra_body"] = want_extra_body
-    assert requests == [expected]
+    actual_0 = dict(requests[0])
+    if "," in spec:
+        bounded_t = actual_0.pop("timeout")
+        assert 0 < bounded_t < llm._RETRY_BUDGET_S
+    else:
+        assert "timeout" not in actual_0
+    assert actual_0 == expected
     assert "max_tokens" not in requests[0]
 
     assert llm.get_llm(max_tokens=4096).call("judge") == "ok"
-    assert requests[1] == {**expected, "max_tokens": 4096}
+    actual_1 = dict(requests[1])
+    if "," in spec:
+        bounded_t1 = actual_1.pop("timeout")
+        assert 0 < bounded_t1 < llm._RETRY_BUDGET_S
+    assert actual_1 == {**expected, "max_tokens": 4096}
 
 
 def test_doctor_accepts_concrete_route_defaults(tmp_path, monkeypatch, capsys):
@@ -559,14 +584,15 @@ def test_doctor_accepts_concrete_route_defaults(tmp_path, monkeypatch, capsys):
     cli._check_config(report)
     assert report.failures == 0
     output = capsys.readouterr().out
-    assert "build=glm-5.4@max,relay-glm-5.4@max,gpt-6.1-terra@high" in output
-    assert "synth=gpt-6.3-astra@xhigh" in output
-    assert "keyword=glm-5.3-flash@low,gpt-6.1-terra@low" in output
-    assert "judge=glm-5.3-flash@high,gpt-6.1-terra@medium" in output
-    assert "gate=glm-5.3-flash@high,gpt-6.1-terra@medium" in output
-    assert "verify=glm-5.3-flash@low,gpt-6.1-terra@low" in output
-    assert "decompose=glm-5.3-flash@high,gpt-6.1-terra@high" in output
-    assert "eval_judge=glm-5.4@max,relay-glm-5.4@max" in output
+    assert "intent=gpt-6.1-terra@high,relay-gpt-6.1-terra@high" in output
+    assert "build=glm-5.4@max,gpt-6.1-terra@high,relay-gpt-6.1-terra@high" in output
+    assert "synth=gpt-6.3-astra@xhigh,relay-gpt-6.3-astra@xhigh" in output
+    assert "keyword=glm-5.3-flash@low,gpt-6.1-terra@low,relay-gpt-6.1-terra@low" in output
+    assert "judge=glm-5.3-flash@high,gpt-6.1-terra@medium,relay-gpt-6.1-terra@medium" in output
+    assert "gate=glm-5.3-flash@high,gpt-6.1-terra@medium,relay-gpt-6.1-terra@medium" in output
+    assert "verify=glm-5.3-flash@low,gpt-6.1-terra@low,relay-gpt-6.1-terra@low" in output
+    assert "decompose=glm-5.3-flash@high,gpt-6.1-terra@high,relay-gpt-6.1-terra@high" in output
+    assert "eval_judge=glm-5.4@max" in output
 
 
 def test_doctor_reports_retired_or_invalid_role_override(tmp_path, monkeypatch, capsys):
@@ -653,7 +679,26 @@ async def test_eval_and_baseline_callers_default_single_target_and_multi_target_
     )
     monkeypatch.setattr(judge_mimo.JA, "validate_judge_json", lambda d, n_gold_nuggets=None: None)
 
-    # --- A. Default eval_judge='glm-5.4@max,relay-glm-5.4@max': two-tier same-model ruler invariant ---
+    # --- A. Default eval_judge='glm-5.4@max': single-target ruler invariant stays on glm-5.4 ---
+    clear_fallback_cooldowns()
+    jm_default, jm_default_calls = make_client([FakeHTTPError(429), valid_judge_reply])
+    counters_default = {"ok": 0, "skip": 0, "fail": 0}
+    res_default = await judge_mimo._judge_one(
+        jm_default,
+        asyncio.Semaphore(1),
+        "vmq_r1",
+        "q1",
+        {"qid": "q1", "gold_keys": ["K1"], "nuggets": ["n1"]},
+        True,
+        counters_default,
+    )
+    assert res_default == ("vmq_r1", "q1", "ok", "attempt=2")
+    assert [c["model"] for c in jm_default_calls] == ["glm-5.4", "glm-5.4"]
+    assert all(c["reasoning_effort"] == "max" and "extra_body" not in c for c in jm_default_calls)
+    assert not is_model_cooled_down("glm-5.4")
+
+    # --- B. Explicit 2-tier same-model override ('glm-5.4@max,relay-glm-5.4@max') ---
+    monkeypatch.setenv("PAPERVAULT_LLM_EVAL_JUDGE", "glm-5.4@max,relay-glm-5.4@max")
     clear_fallback_cooldowns()
     srb_client, srb_calls = make_client(
         [
@@ -736,25 +781,6 @@ async def test_eval_and_baseline_callers_default_single_target_and_multi_target_
     assert res == ("vmq_r1", "q1", "ok", "attempt=1")
     assert [c["model"] for c in jm_calls] == ["glm-5.4", "relay-glm-5.4"]
 
-    # --- B. Explicit single-target override stays on glm-5.4 across outer retries ---
-    monkeypatch.setenv("PAPERVAULT_LLM_EVAL_JUDGE", "glm-5.4@max")
-    clear_fallback_cooldowns()
-    jm_single, jm_single_calls = make_client([FakeHTTPError(429), valid_judge_reply])
-    counters_single = {"ok": 0, "skip": 0, "fail": 0}
-    res_single = await judge_mimo._judge_one(
-        jm_single,
-        asyncio.Semaphore(1),
-        "vmq_r1",
-        "q1",
-        {"qid": "q1", "gold_keys": ["K1"], "nuggets": ["n1"]},
-        True,
-        counters_single,
-    )
-    assert res_single == ("vmq_r1", "q1", "ok", "attempt=2")
-    assert [c["model"] for c in jm_single_calls] == ["glm-5.4", "glm-5.4"]
-    assert all(c["reasoning_effort"] == "max" and "extra_body" not in c for c in jm_single_calls)
-    assert not is_model_cooled_down("glm-5.4")
-
     # --- C. 3-hop failover: glm -> relay (402 / 403 quota) -> gpt-6.1-terra ---
     monkeypatch.setenv(
         "PAPERVAULT_LLM_EVAL_JUDGE",
@@ -806,7 +832,7 @@ def test_extraction_registration_effective_recipe_records_max_tokens_and_digest(
     default_recipe = effective_recipe("mineru2.5-pro")
     assert (
         default_recipe["gate"]["configured_model"]
-        == "glm-5.3-flash@high,gpt-6.1-terra@medium"
+        == "glm-5.3-flash@high,gpt-6.1-terra@medium,relay-gpt-6.1-terra@medium"
     )
     assert default_recipe["gate"]["max_tokens"] is None
     canon_default, digest_default = canonical_recipe(default_recipe)
@@ -1150,3 +1176,74 @@ async def test_openai_fallback_helper_does_not_failover_on_proxy_invalid_key():
             messages=[{"role": "user", "content": "hi"}],
         )
     assert calls == ["gpt-6.1-terra"]
+
+
+@pytest.mark.parametrize(
+    "status_code,message,want",
+    [
+        (
+            400,
+            "litellm.BadRequestError: Litellm_proxyException - 模型 glm-5.4 已被网关禁用（企业侧多出、当前不使用）",
+            True,
+        ),
+        (
+            400,
+            "Invalid model name passed in model=relay-glm-5.4. Call `/v1/models` to view available models.",
+            True,
+        ),
+        (
+            404,
+            '{"error": {"code": "model_not_found", "message": "The model `glm-5.4` does not exist or you do not have access to it."}}',
+            True,
+        ),
+        (400, "model has been disabled by gateway administrator", True),
+        (400, "Model glm-5.4 is disabled", True),
+        (404, "Model not found", True),
+        (404, "The model 'glm-5.4' does not exist.", True),
+        (400, "No healthy deployment available for model", True),
+        (400, "Invalid parameter: messages[0].content must be a string", False),
+        (403, "Forbidden: model access denied", False),
+        (401, "Authentication Error, Invalid proxy server token", False),
+        (400, "Invalid proxy server token: model_not_found", False),
+    ],
+)
+def test_is_model_unavailable_error_matrix(status_code, message, want):
+    class _Err(Exception):
+        pass
+
+    err = _Err(message)
+    err.status_code = status_code
+    assert llm_routing.is_model_unavailable_error(err) is want
+
+
+@pytest.mark.asyncio
+async def test_openai_fallback_helper_fails_over_on_model_disabled_with_quota_cooldown(monkeypatch):
+    from types import SimpleNamespace
+
+    clock = [5000.0]
+    monkeypatch.setattr(llm_routing.time, "monotonic", lambda: clock[0])
+
+    class _ModelDisabled(Exception):
+        status_code = 400
+
+    calls: list[str] = []
+
+    async def create(**kwargs):
+        calls.append(kwargs["model"])
+        if len(calls) == 1:
+            raise _ModelDisabled(
+                "litellm.BadRequestError: Litellm_proxyException - 模型 glm-5.4 已被网关禁用（企业侧多出、当前不使用）"
+            )
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="tier3-ok"))])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    resp = await llm_routing.create_openai_chat_completion_with_fallback(
+        client,
+        parse_targets("relay-glm-5.4@max,gpt-6.1-terra@high"),
+        messages=[{"role": "user", "content": "hi"}],
+    )
+    assert resp.choices[0].message.content == "tier3-ok"
+    assert calls == ["relay-glm-5.4", "gpt-6.1-terra"]
+    # Must apply the 600s quota cooldown, not the 120s transient cooldown.
+    assert is_model_cooled_down("relay-glm-5.4", now=5300.0)
+    assert not is_model_cooled_down("relay-glm-5.4", now=5601.0)

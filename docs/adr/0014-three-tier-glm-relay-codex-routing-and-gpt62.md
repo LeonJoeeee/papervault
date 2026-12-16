@@ -59,3 +59,17 @@ Three failover refinements extend the policy above without changing default role
 
 1. **Upgrade default `synth` to `gpt-6.3-astra@xhigh`.** Following consolidation of the local LLM Gateway `codex-subscription` channel onto `gpt-6.3-astra` (retiring `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6-astra`, and `gpt-6.1-sol`), upgrade `_DEFAULT_ROUTES["synth"]` from `gpt-6.2-astra@xhigh` to `gpt-6.3-astra@xhigh` (all other single-target and multi-tier role routes remain unchanged).
 2. **`gpt-6.3-astra` always-on modifier registration.** Register `gpt-6.3-astra` in `_CODEX_ALWAYS_ON_PREFIXES` (`@low|@medium|@high|@xhigh|@max`, rejecting `@none`, `@thinking`, `@nothinking`), while retaining legacy prefixes (`gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`, `gpt-6.1-sol`) in the validator set for backward compatibility with explicit overrides and historical route parsing.
+
+## Amendment (2026-12-16)
+
+1. **Retire `relay-glm-5.4` defaults and add paid relay GPT (`relay-gpt-6.3-astra`, `relay-gpt-6.1-terra`) as final fallback.** After the upstream relay (`api.aibvv.cn`) disabled `glm-5.4` (`HTTP 400: 模型 glm-5.4 已被网关禁用`) and a dedicated relay GPT key was registered on the local LLM Gateway (`relay-gpt-6.3-astra`, `relay-gpt-6.1-terra`), update default routes to exhaust free subscriptions first (official GLM → Codex subscription) and fall back to paid relay GPT last, eliminating single-target Codex outages on interactive serving as well:
+   - Interactive Codex → relay GPT (two-tier same-model):
+     - `intent` → `gpt-6.1-terra@high,relay-gpt-6.1-terra@high`
+     - `synth` → `gpt-6.3-astra@xhigh,relay-gpt-6.3-astra@xhigh`
+   - Three-tier GLM → Codex → relay GPT:
+     - `build` → `glm-5.4@max,gpt-6.1-terra@high,relay-gpt-6.1-terra@high`
+     - `keyword`, `verify` → `glm-5.3-flash@low,gpt-6.1-terra@low,relay-gpt-6.1-terra@low`
+     - `gate`, `judge` → `glm-5.3-flash@high,gpt-6.1-terra@medium,relay-gpt-6.1-terra@medium`
+     - `decompose` → `glm-5.3-flash@high,gpt-6.1-terra@high,relay-gpt-6.1-terra@high`
+   - Single-version benchmark ruler invariant: `eval_judge` → `glm-5.4@max` (no cross-family GPT fallback).
+2. **Relay GPT modifier registration and upstream model-unavailable failover (`is_model_unavailable_error`).** Register `relay-gpt-6.3-astra` in `_CODEX_ALWAYS_ON_PREFIXES` (`@low|@medium|@high|@xhigh|@max`, rejecting `@none`) and `relay-gpt-6.1-terra` in `_CODEX_DISABLE_CAPABLE_PREFIXES` (`@none..@max`). Add `is_model_unavailable_error(exc, code)` across all multi-target failover callers so HTTP `400`/`404` responses explicitly indicating a gateway/relay-disabled or retired model (`已被网关禁用`, `model_not_found`, `Invalid model name passed in`, etc.) cool down the dead leg for `PAPERVAULT_LLM_QUOTA_COOLDOWN_S` (`600` s) and advance cleanly to the next target, while genuine request-validation `400` and credential `401`/`403` errors continue failing fast.

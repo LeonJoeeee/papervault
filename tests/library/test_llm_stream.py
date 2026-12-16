@@ -641,3 +641,57 @@ def test_llm_call_forwards_explicit_timeout_to_provider(monkeypatch):
     assert client.call("ping", timeout=15.0) == "ok"
     assert len(calls) == 1
     assert 0 < calls[0]["timeout"] <= 15.0
+
+
+def test_library_multi_target_fails_over_on_model_disabled_400_to_relay_gpt(monkeypatch):
+    from papervault.llm_routing import is_model_cooled_down, parse_targets
+
+    err = litellm.BadRequestError(
+        "litellm.BadRequestError: Litellm_proxyException - 模型 glm-5.4 已被网关禁用（企业侧多出、当前不使用）",
+        model="relay-glm-5.4",
+        llm_provider="openai",
+    )
+    calls = responses(monkeypatch, err, Stream([chunk("relay-ok"), chunk(finish="stop")]))
+    client = L.LLM(
+        "openai/relay-glm-5.4",
+        targets=parse_targets("relay-glm-5.4@max,relay-gpt-6.1-terra@high"),
+    )
+    assert client.call("ping") == "relay-ok"
+    assert [c["model"] for c in calls] == ["openai/relay-glm-5.4", "openai/relay-gpt-6.1-terra"]
+    assert is_model_cooled_down("relay-glm-5.4")
+
+
+def test_library_two_target_hung_primary_bounded_inside_retry_budget_and_fails_over(monkeypatch):
+    from types import SimpleNamespace
+
+    from papervault.llm_routing import parse_targets
+
+    clock = [1000.0]
+    monkeypatch.setattr(L, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda _: None))
+    monkeypatch.setattr(L, "_RETRY_BUDGET_S", 480.0)
+    monkeypatch.setattr(L, "_CLIENT_TIMEOUT_S", 900.0)
+    monkeypatch.setattr(L, "_FIRST_CHUNK_S", 0.0)
+
+    seen: list[tuple[str, float | None]] = []
+
+    def fake_create(**kw):
+        seen.append((kw["model"], kw.get("timeout")))
+        if kw["model"] == "openai/gpt-6.1-terra":
+            clock[0] += float(kw.get("timeout") or L._CLIENT_TIMEOUT_S)
+            raise L.StreamTruncated("no first chunk")
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="relay-intent-ok"), finish_reason="stop")],
+            usage=None,
+            model="relay-gpt-6.1-terra",
+            provider="openai",
+        )
+
+    monkeypatch.setattr(L, "_create_completion", fake_create)
+    client = L.LLM(
+        "openai/gpt-6.1-terra",
+        targets=parse_targets("gpt-6.1-terra@high,relay-gpt-6.1-terra@high"),
+    )
+    assert client.call("intent prompt") == "relay-intent-ok"
+    assert seen[0] == ("openai/gpt-6.1-terra", pytest.approx(336.0))  # 70% of 480s budget
+    assert seen[1][0] == "openai/relay-gpt-6.1-terra"
+    assert seen[1][1] is None  # final leg retains default client timeout when caller omitted timeout

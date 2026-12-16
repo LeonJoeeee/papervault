@@ -519,15 +519,15 @@ def test_fallback_cooldown_lifecycle(monkeypatch):
 
 @pytest.mark.parametrize("gateway", [False, True])
 @pytest.mark.parametrize(
-    "spec,want_model,want_extra_body",
+    "spec,want_model,want_reasoning_effort",
     [
-        ("gpt-6.1-terra@medium", "openai/gpt-6.1-terra", {"reasoning_effort": "medium"}),
-        ("glm-5.3-flash@high,gpt-6.1-terra@medium", "openai/glm-5.3-flash", {"reasoning_effort": "high"}),
-        ("gpt-4.1-mini", "openai/gpt-4.1-mini", None),
+        ("gpt-6.1-terra@medium", "gpt-6.1-terra", "medium"),
+        ("glm-5.3-flash@high,gpt-6.1-terra@medium", "glm-5.3-flash", "high"),
+        ("gpt-4.1-mini", "gpt-4.1-mini", None),
     ],
 )
-def test_library_get_llm_sends_litellm_wire_kwargs(
-    tmp_path, monkeypatch, gateway, spec, want_model, want_extra_body,
+def test_library_get_llm_sends_openai_wire_kwargs(
+    tmp_path, monkeypatch, gateway, spec, want_model, want_reasoning_effort,
 ):
     from types import SimpleNamespace
     from papervault.library import llm
@@ -556,8 +556,8 @@ def test_library_get_llm_sends_litellm_wire_kwargs(
         "base_url": "https://gateway.example/v1" if gateway else "https://direct.example/v1",
         "api_key": "test-key",
     }
-    if want_extra_body is not None:
-        expected["extra_body"] = want_extra_body
+    if want_reasoning_effort is not None:
+        expected["reasoning_effort"] = want_reasoning_effort
     actual_0 = dict(requests[0])
     if "," in spec:
         bounded_t = actual_0.pop("timeout")

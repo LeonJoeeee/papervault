@@ -259,7 +259,26 @@ def _use_pg_catalog(vault_path: Path) -> tuple[str, str] | None:
 
 
 def _pg_catalog_stamp(dsn: str, schema: str) -> tuple[int, int, int]:
+    """Return a monotonic catalog stamp for cache & scheduler change detection.
+
+    Prefers an O(1) index-only ``MAX(id)`` lookup on append-only ``{schema}.audit``
+    (all catalog writers serialize under a schema advisory xact lock and append an
+    audit row in the same transaction), avoiding full-table sequential scans on
+    ``{schema}.records``. Tradeoff: rare audit-only events (such as a duplicate
+    registration with novel observations) conservatively trigger one cache refresh
+    rather than risking staleness or requiring new catalog indexes. Falls back to
+    the ``records`` aggregate when ``audit`` is empty or absent (e.g. minimal
+    test fixtures).
+    """
     with _pg_connection(dsn) as conn:
+        try:
+            audit_row = conn.execute(sql.SQL(
+                "SELECT MAX(id) AS max_audit_id FROM {}"
+            ).format(sql.Identifier(schema, "audit"))).fetchone()
+        except psycopg.errors.UndefinedTable:
+            audit_row = None
+        if audit_row is not None and audit_row.get("max_audit_id") is not None:
+            return (-1, int(audit_row["max_audit_id"]), 0)
         row = conn.execute(sql.SQL(
             "SELECT COALESCE(SUM(revision), 0) AS sum_rev, "
             "COALESCE(MAX(revision), 0) AS max_rev, COUNT(*) AS cnt FROM {}"

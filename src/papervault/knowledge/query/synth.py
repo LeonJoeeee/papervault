@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 import time
 from typing import Any
 
@@ -57,20 +58,26 @@ _SYNTH_MAX_TOKENS: int | None = _optional_int_env("KS_SYNTH_MAX_TOKENS")
 # <= 0 disables the ceiling.
 _SYNTH_MAX_PROMPT_TOKENS: int = int(os.getenv("KS_SYNTH_MAX_PROMPT_TOKENS", "160000"))
 _PROMPT_TOKENIZER: Any = None
+_PROMPT_TOKENIZER_LOCK = threading.Lock()
 
 
 def _count_prompt_tokens(text: str) -> int:
     global _PROMPT_TOKENIZER
-    if _PROMPT_TOKENIZER is None:
-        try:
-            from lightrag.utils import TiktokenTokenizer
+    tokenizer = _PROMPT_TOKENIZER
+    if tokenizer is None:
+        with _PROMPT_TOKENIZER_LOCK:
+            tokenizer = _PROMPT_TOKENIZER
+            if tokenizer is None:
+                try:
+                    from lightrag.utils import TiktokenTokenizer
 
-            _PROMPT_TOKENIZER = TiktokenTokenizer()
-        except Exception:  # noqa: BLE001 — fallback to char estimate if tokenizer unavailable
-            _PROMPT_TOKENIZER = False
-    if _PROMPT_TOKENIZER:
+                    tokenizer = TiktokenTokenizer()
+                except Exception:  # noqa: BLE001 — fallback to char estimate if tokenizer unavailable
+                    tokenizer = False
+                _PROMPT_TOKENIZER = tokenizer
+    if tokenizer:
         try:
-            return len(_PROMPT_TOKENIZER.encode(text))
+            return len(tokenizer.encode(text))
         except Exception:  # noqa: BLE001
             pass
     return (len(text) + 3) // 4
@@ -405,7 +412,10 @@ def _build_prompt_with_chunks(
     presented_chunks: list[dict[str, Any]] = [e[0] for e in chunk_entries]
 
     max_tokens = _SYNTH_MAX_PROMPT_TOKENS
-    if max_tokens > 0 and chunk_entries and len(prompt) * 4 > max_tokens:
+    # Exact upper bound for byte-level BPE (tiktoken) and the (len+3)//4 fallback:
+    # every token encodes >= 1 UTF-8 byte, so len(utf8_bytes) <= max_tokens guarantees
+    # token count <= max_tokens without invoking the tokenizer (even for CJK/LaTeX).
+    if max_tokens > 0 and chunk_entries and len(prompt.encode("utf-8")) > max_tokens:
         total_tokens = _count_prompt_tokens(prompt)
         if total_tokens > max_tokens:
             base_tokens = _count_prompt_tokens(_render_prompt(blocks + [_CHUNKS_PREAMBLE], intent))
@@ -550,7 +560,9 @@ async def synth_answer(
     On LLM failure, returns a clean honesty fallback string rather than raising —
     the out-feed must still return a well-formed {answer, cited_papers, kb_coverage}.
     """
-    prompt, kept_chunks = _build_prompt_with_chunks(data, intent, kb_coverage, _annotated=_annotated)
+    prompt, kept_chunks = await asyncio.to_thread(
+        _build_prompt_with_chunks, data, intent, kb_coverage, _annotated=_annotated
+    )
     if _presented_chunks_out is not None:
         _presented_chunks_out[:] = kept_chunks
     level = route("synth")

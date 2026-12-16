@@ -642,7 +642,7 @@ class Paper(BaseModel):
             a += " et al."
         return f"{a} ({self.year or '?'}) — {self.title[:80]}"
 
-    def to_bibtex(self, library=None) -> str:
+    def to_bibtex(self, library=None, *, _artifact_index=None) -> str:
         """Render this paper as a BibTeX entry. Picks @article when DOI/venue
         present, @misc otherwise.
 
@@ -697,15 +697,39 @@ class Paper(BaseModel):
         # floor`` — so ONLY the 2 no-pdf rows ever emit a txt ``file=`` link.
         if library is not None:
             file_paths: list[str] = []
-            if library.has_pdf(self.key):
-                file_paths.append(str(library.pdf_path(self.key).resolve()))
-            if library.has_extract(self.key, "md"):
-                file_paths.append(str(library.md_path(self.key).resolve()))
-            elif (not library.has_pdf(self.key)
-                  and library.has_extract(self.key, "txt")
-                  and (self.download_status or "") not in DOWNLOAD_STATUS_TERMINAL
-                  and _txt_size_ok(library, self.key)):
-                file_paths.append(str(library.txt_path(self.key).resolve()))
+            if _artifact_index is not None:
+                pdfs, mds, txts = _artifact_index
+                pdf_resolved = pdfs.get(self.key)
+                if pdf_resolved is None and self.merge_budget is not None and self.pdf_path:
+                    if library.has_pdf(self.key):
+                        pdf_resolved = str(library.pdf_path(self.key).resolve())
+                if pdf_resolved is not None:
+                    file_paths.append(pdf_resolved)
+                md_resolved = mds.get(self.key)
+                if md_resolved is None and self.merge_budget is not None and self.md_path:
+                    if library.has_extract(self.key, "md"):
+                        md_resolved = str(library.md_path(self.key).resolve())
+                if md_resolved is not None:
+                    file_paths.append(md_resolved)
+                elif (pdf_resolved is None
+                      and (self.download_status or "") not in DOWNLOAD_STATUS_TERMINAL):
+                    txt_resolved = txts.get(self.key)
+                    if txt_resolved is None and self.merge_budget is not None and self.txt_path:
+                        if library.has_extract(self.key, "txt") and _txt_size_ok(library, self.key):
+                            txt_resolved = str(library.txt_path(self.key).resolve())
+                    if txt_resolved is not None:
+                        file_paths.append(txt_resolved)
+            else:
+                has_pdf = library.has_pdf(self.key)
+                if has_pdf:
+                    file_paths.append(str(library.pdf_path(self.key).resolve()))
+                if library.has_extract(self.key, "md"):
+                    file_paths.append(str(library.md_path(self.key).resolve()))
+                elif (not has_pdf
+                      and library.has_extract(self.key, "txt")
+                      and (self.download_status or "") not in DOWNLOAD_STATUS_TERMINAL
+                      and _txt_size_ok(library, self.key)):
+                    file_paths.append(str(library.txt_path(self.key).resolve()))
             if file_paths:
                 fields.append(("file", _bib_escape(";".join(file_paths))))
 

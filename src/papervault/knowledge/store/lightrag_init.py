@@ -44,30 +44,94 @@ import time
 from papervault.knowledge.config import CONFIG
 from papervault.knowledge.store.bge_worker import (
     _BGEWorkerClient,
-    get_default_worker,
+    _load_hf_local_first,
+    build_embed_model,
+    get_embed_worker,
+    get_rerank_worker,
+    is_cpu_device,
     predict_with_oom_retry as _shared_predict_with_oom_retry,
 )
 
 log = logging.getLogger("ks.store.lightrag_init")
 
+
+def _optional_float_env(name: str) -> float | None:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        log.warning("Invalid %s=%r; falling back to KS_BGE_IDLE_TIMEOUT", name, raw)
+        return None
+
+
 _BGE_MODEL: object = None
 _BGE_RERANKER: object = None
-_BGE_WORKER: _BGEWorkerClient = get_default_worker()
-# Guards the two lazy GPU-model singletons (issue #31). The models are now LOADED inside the
+_DEFAULT_EMBED_WORKER: _BGEWorkerClient = get_embed_worker()
+_DEFAULT_RERANK_WORKER: _BGEWorkerClient = get_rerank_worker()
+_EMBED_WORKER: _BGEWorkerClient = _DEFAULT_EMBED_WORKER
+_RERANK_WORKER: _BGEWorkerClient = _DEFAULT_RERANK_WORKER
+# Legacy single-worker hook retained for callers/tests that monkeypatch `_BGE_WORKER`.
+_BGE_WORKER: _BGEWorkerClient = _DEFAULT_EMBED_WORKER
+# Guards the two lazy model singletons (issue #31). The models are now LOADED inside the
 # offload worker thread (not on the event loop), so first-use construction can race across
 # threads (embed sem may be >1; rerank sem defaults 2). Double-checked locking keeps the load
 # single-flight without adding any steady-state cost (the None fast-path skips the lock).
 _MODEL_LOAD_LOCK = threading.Lock()
 
-# One idle clock covers both models (and the on-demand worker subprocess). Activity is counted
-# around synchronous inference, including lazy load, so the timer cannot discard a model or
-# terminate the worker while an operation uses it.
+# Independent idle clocks for embed and rerank so background ingestion never keeps the GPU
+# reranker subprocess pinned in VRAM. Each role falls back to KS_BGE_IDLE_TIMEOUT when its
+# role-specific env var (KS_BGE_EMBED_IDLE_TIMEOUT / KS_BGE_RERANK_IDLE_TIMEOUT) is unset.
 _IDLE_UNLOAD_ENABLED = os.getenv("KS_BGE_IDLE_UNLOAD", "0") == "1"
 _IDLE_UNLOAD_TIMEOUT = float(os.getenv("KS_BGE_IDLE_TIMEOUT", "600"))
-_IDLE_UNLOAD_LOCK = threading.Lock()
-_IDLE_UNLOAD_TIMER: threading.Timer | None = None
-_IDLE_UNLOAD_GENERATION = 0
-_IDLE_UNLOAD_ACTIVE = 0
+_EMBED_IDLE_TIMEOUT: float | None = _optional_float_env("KS_BGE_EMBED_IDLE_TIMEOUT")
+_RERANK_IDLE_TIMEOUT: float | None = _optional_float_env("KS_BGE_RERANK_IDLE_TIMEOUT")
+
+
+class _IdleSlot:
+    """Per-role activity counter and idle-unload timer."""
+
+    def __init__(self, role: str) -> None:
+        self.role = role
+        self.lock = threading.Lock()
+        self.timer: threading.Timer | None = None
+        self.generation = 0
+        self.active = 0
+
+    def timeout_s(self) -> float:
+        override = _EMBED_IDLE_TIMEOUT if self.role == "embed" else _RERANK_IDLE_TIMEOUT
+        return _IDLE_UNLOAD_TIMEOUT if override is None else override
+
+    def cancel_timer_locked(self) -> None:
+        self.generation += 1
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+
+
+_EMBED_IDLE = _IdleSlot("embed")
+_RERANK_IDLE = _IdleSlot("rerank")
+
+
+def _active_embed_worker() -> _BGEWorkerClient:
+    if _BGE_WORKER is not _DEFAULT_EMBED_WORKER and _EMBED_WORKER is _DEFAULT_EMBED_WORKER:
+        return _BGE_WORKER
+    return _EMBED_WORKER
+
+
+def _active_rerank_worker() -> _BGEWorkerClient:
+    if _BGE_WORKER is not _DEFAULT_EMBED_WORKER and _RERANK_WORKER is _DEFAULT_RERANK_WORKER:
+        return _BGE_WORKER
+    return _RERANK_WORKER
+
+
+def _embed_device() -> str:
+    return os.getenv("BGE_M3_DEVICE", CONFIG.bge_m3.device)
+
+
+def _embed_device_is_cpu() -> bool:
+    return is_cpu_device(_embed_device())
 
 
 def _worker_mode() -> str:
@@ -95,33 +159,44 @@ def _trim_malloc() -> None:
         pass
 
 
-def _release_loaded_models_locked() -> bool:
-    """Release any resident in-process models and/or shut down the BGE worker subprocess.
+def _release_slot_locked(slot: _IdleSlot) -> bool:
+    """Release in-process model and/or subprocess worker for one role (`embed` or `rerank`).
 
-    Caller MUST hold `_IDLE_UNLOAD_LOCK`. Never imports `torch` when only the
-    subprocess worker was active.
+    Caller MUST hold `slot.lock`. Never imports `torch` or runs full-heap `gc.collect()`
+    in the parent process when only a subprocess worker was shut down.
     """
     global _BGE_MODEL, _BGE_RERANKER
-    had_inprocess = _BGE_MODEL is not None or _BGE_RERANKER is not None
-    had_worker = _BGE_WORKER.is_running()
+    is_embed = slot.role == "embed"
+    worker = _active_embed_worker() if is_embed else _active_rerank_worker()
+    other_worker = _active_rerank_worker() if is_embed else _active_embed_worker()
+    other_slot = _RERANK_IDLE if is_embed else _EMBED_IDLE
+
+    had_inprocess = (_BGE_MODEL is not None) if is_embed else (_BGE_RERANKER is not None)
+    # If a legacy test pointed both roles at one shared worker object, do not shut it
+    # down while the sibling role has an in-flight RPC.
+    shared_busy = worker is other_worker and other_slot.active > 0
+    had_worker = (not shared_busy) and worker.is_running()
     if not had_inprocess and not had_worker:
         return False
+
     started = time.perf_counter()
     if had_worker:
-        _BGE_WORKER.shutdown()
+        worker.shutdown()
     if had_inprocess:
-        _BGE_MODEL = None
-        _BGE_RERANKER = None
-    gc.collect()
-    if had_inprocess:
+        if is_embed:
+            _BGE_MODEL = None
+        else:
+            _BGE_RERANKER = None
+        gc.collect()
         try:
             import torch
             torch.cuda.empty_cache()
         except Exception:
-            log.exception("bge idle unload: CUDA cache release failed")
+            log.exception("bge %s idle unload: CUDA cache release failed", slot.role)
     _trim_malloc()
     log.info(
-        "bge embedder and reranker unloaded after idle in %.3fs (inprocess=%s, worker=%s)",
+        "bge %s unloaded after idle in %.3fs (inprocess=%s, worker=%s)",
+        slot.role,
         time.perf_counter() - started,
         had_inprocess,
         had_worker,
@@ -129,72 +204,73 @@ def _release_loaded_models_locked() -> bool:
     return True
 
 
-def _unload_idle_models(generation: int) -> None:
-    global _IDLE_UNLOAD_TIMER
-    with _IDLE_UNLOAD_LOCK:
-        if generation != _IDLE_UNLOAD_GENERATION or _IDLE_UNLOAD_ACTIVE:
+def _unload_idle_slot(slot: _IdleSlot, generation: int) -> None:
+    with slot.lock:
+        if generation != slot.generation or slot.active:
             return
-        _IDLE_UNLOAD_TIMER = None
-        _release_loaded_models_locked()
+        slot.timer = None
+        _release_slot_locked(slot)
 
 
 def unload_bge_models(*, force: bool = False) -> bool:
-    """Explicitly unload in-process BGE models and/or shut down the worker subprocess.
+    """Explicitly unload in-process BGE models and/or shut down the worker subprocesses.
 
     Returns True if anything was unloaded/terminated. Unless `force=True`, skips
-    unloading while an embed/rerank call is actively in flight.
+    any role whose embed/rerank call is actively in flight.
     """
-    global _IDLE_UNLOAD_GENERATION, _IDLE_UNLOAD_TIMER
-    with _IDLE_UNLOAD_LOCK:
-        if not force and _IDLE_UNLOAD_ACTIVE:
-            return False
-        _IDLE_UNLOAD_GENERATION += 1
-        if _IDLE_UNLOAD_TIMER is not None:
-            _IDLE_UNLOAD_TIMER.cancel()
-            _IDLE_UNLOAD_TIMER = None
-        return _release_loaded_models_locked()
+    unloaded = False
+    for slot in (_EMBED_IDLE, _RERANK_IDLE):
+        with slot.lock:
+            if not force and slot.active:
+                continue
+            slot.cancel_timer_locked()
+            if _release_slot_locked(slot):
+                unloaded = True
+    return unloaded
 
 
 def shutdown_bge_worker(timeout: float = 5.0) -> bool:
-    """Gracefully terminate and reap the BGE worker subprocess (for server/process exit)."""
-    global _IDLE_UNLOAD_GENERATION, _IDLE_UNLOAD_TIMER
-    if _IDLE_UNLOAD_LOCK.acquire(timeout=timeout):
-        try:
-            _IDLE_UNLOAD_GENERATION += 1
-            if _IDLE_UNLOAD_TIMER is not None:
-                _IDLE_UNLOAD_TIMER.cancel()
-                _IDLE_UNLOAD_TIMER = None
-        finally:
-            _IDLE_UNLOAD_LOCK.release()
-    return _BGE_WORKER.shutdown(timeout=timeout, force_if_busy=True)
+    """Gracefully terminate and reap all active BGE worker subprocesses (for server exit)."""
+    for slot in (_EMBED_IDLE, _RERANK_IDLE):
+        if slot.lock.acquire(timeout=timeout):
+            try:
+                slot.cancel_timer_locked()
+            finally:
+                slot.lock.release()
+    stopped = False
+    seen_ids: set[int] = set()
+    for worker in (_active_embed_worker(), _active_rerank_worker()):
+        if id(worker) in seen_ids:
+            continue
+        seen_ids.add(id(worker))
+        if worker.shutdown(timeout=timeout, force_if_busy=True):
+            stopped = True
+    return stopped
 
 
 @contextmanager
-def _model_activity():
-    global _IDLE_UNLOAD_ACTIVE, _IDLE_UNLOAD_GENERATION, _IDLE_UNLOAD_TIMER
+def _slot_activity(slot: _IdleSlot):
     # Always track active inference (even when KS_BGE_IDLE_UNLOAD=0) so explicit
     # `unload_bge_models(force=False)` sees in-flight work and returns False
     # immediately instead of blocking on the worker lock.
-    with _IDLE_UNLOAD_LOCK:
-        _IDLE_UNLOAD_GENERATION += 1
-        if _IDLE_UNLOAD_TIMER is not None:
-            _IDLE_UNLOAD_TIMER.cancel()
-            _IDLE_UNLOAD_TIMER = None
-        _IDLE_UNLOAD_ACTIVE += 1
+    with slot.lock:
+        slot.cancel_timer_locked()
+        slot.active += 1
     try:
         yield
     finally:
-        with _IDLE_UNLOAD_LOCK:
-            _IDLE_UNLOAD_ACTIVE -= 1
-            if _IDLE_UNLOAD_ACTIVE == 0:
-                _IDLE_UNLOAD_GENERATION += 1
+        with slot.lock:
+            slot.active -= 1
+            if slot.active == 0:
+                slot.generation += 1
                 if _IDLE_UNLOAD_ENABLED:
-                    _IDLE_UNLOAD_TIMER = threading.Timer(
-                        _IDLE_UNLOAD_TIMEOUT, _unload_idle_models,
-                        args=(_IDLE_UNLOAD_GENERATION,),
+                    slot.timer = threading.Timer(
+                        slot.timeout_s(),
+                        _unload_idle_slot,
+                        args=(slot, slot.generation),
                     )
-                    _IDLE_UNLOAD_TIMER.daemon = True
-                    _IDLE_UNLOAD_TIMER.start()
+                    slot.timer.daemon = True
+                    slot.timer.start()
 
 # Rerank concurrency gate + integrity counter (2026-06-07, eval-trust drill).
 # Unlike embedding (embedding_func_max_async=16 in graph.py), LightRAG calls rerank_model_func
@@ -248,14 +324,8 @@ def _get_bge_model() -> object:
     if _BGE_MODEL is None:
         with _MODEL_LOAD_LOCK:
             if _BGE_MODEL is None:
-                from FlagEmbedding import BGEM3FlagModel
-
                 started = time.perf_counter()
-                _BGE_MODEL = BGEM3FlagModel(
-                    CONFIG.bge_m3.model_path,
-                    use_fp16=True,
-                    devices=[CONFIG.bge_m3.device],
-                )
+                _BGE_MODEL = build_embed_model(CONFIG.bge_m3.model_path, _embed_device())
                 if _IDLE_UNLOAD_ENABLED:
                     log.info("bge embedder loaded in %.3fs", time.perf_counter() - started)
     return _BGE_MODEL
@@ -310,10 +380,10 @@ def _bge_encode_sync(texts: list[str]):
     import numpy as np
 
     # Load INSIDE the worker thread (issue #31): the first-use model load is a multi-second
-    # synchronous CUDA op — keeping it off the event loop is the whole point of the offload.
-    with _model_activity():
+    # synchronous op — keeping it off the event loop is the whole point of the offload.
+    with _slot_activity(_EMBED_IDLE):
         if _use_subprocess_embedder():
-            return _BGE_WORKER.embed(texts, batch_size=32, max_length=8192)
+            return _active_embed_worker().embed(texts, batch_size=32, max_length=8192)
         model = _get_bge_model()
         # BGE-M3 supports 8192; the live chunker feeds chunk_token_size=2400 (tiktoken) chunks
         # (BGE-M3 tokenizer counts them ~2617 mean / ~3485 max). max_length=512 silently truncated
@@ -322,16 +392,31 @@ def _bge_encode_sync(texts: list[str]):
         return np.array(result["dense_vecs"])
 
 
-async def _bge_embed(texts: list[str]):
-    """LightRAG embedding func — wraps BGE-M3 inference.
+def _slice_cpu_embed_texts(texts: list[str]) -> list[list[str]]:
+    """Split large CPU embed calls into bounded slices (~<=9s each) so background ingest
+    releases `_EMBED_SEM` frequently and never starves interactive `kg_search` (25s timeout)."""
+    if len(texts) <= 1 or not _embed_device_is_cpu():
+        return [texts]
+    max_chars = max(1000, int(os.getenv("KS_BGE_CPU_SLICE_MAX_CHARS", "16000")))
+    max_items = max(1, int(os.getenv("KS_BGE_CPU_SLICE_MAX_TEXTS", "16")))
+    slices: list[list[str]] = []
+    cur: list[str] = []
+    cur_chars = 0
+    for text in texts:
+        n_chars = len(text)
+        if cur and (len(cur) >= max_items or cur_chars + n_chars > max_chars):
+            slices.append(cur)
+            cur = [text]
+            cur_chars = n_chars
+        else:
+            cur.append(text)
+            cur_chars += n_chars
+    if cur:
+        slices.append(cur)
+    return slices
 
-    The synchronous CUDA load+encode is offloaded to a thread (KS_EMBED_OFFLOAD) under a
-    GPU-concurrency semaphore so it never blocks the S4 single event loop (issue #31).
-    KS_EMBED_OFFLOAD=0 restores the legacy sync-on-loop call (kept only as a diagnostic/revert
-    lever — it is the pre-#31 bug)."""
-    if not _EMBED_OFFLOAD:
-        return _bge_encode_sync(texts)
-    sem = _get_embed_sem()
+
+async def _run_embed_slice_offloaded(sem: "asyncio.Semaphore", texts: list[str]):
     await sem.acquire()
     worker = asyncio.create_task(asyncio.to_thread(_bge_encode_sync, texts))
 
@@ -342,6 +427,30 @@ async def _bge_embed(texts: list[str]):
 
     worker.add_done_callback(finished)
     return await asyncio.shield(worker)
+
+
+async def _bge_embed(texts: list[str]):
+    """LightRAG embedding func — wraps BGE-M3 inference.
+
+    The synchronous load+encode is offloaded to a thread (KS_EMBED_OFFLOAD) under a
+    concurrency semaphore so it never blocks the S4 single event loop (issue #31).
+    KS_EMBED_OFFLOAD=0 restores the legacy sync-on-loop call (kept only as a diagnostic/revert
+    lever — it is the pre-#31 bug). On CPU, large batches are sliced across permit acquisitions
+    so interactive `kg_search` / `query` embeds are not starved behind multi-chunk ingest."""
+    if not _EMBED_OFFLOAD:
+        return _bge_encode_sync(texts)
+    sem = _get_embed_sem()
+    slices = _slice_cpu_embed_texts(texts)
+    if len(slices) == 1:
+        return await _run_embed_slice_offloaded(sem, slices[0])
+    import numpy as np
+
+    parts = []
+    for idx, chunk in enumerate(slices):
+        parts.append(await _run_embed_slice_offloaded(sem, chunk))
+        if idx + 1 < len(slices):
+            await asyncio.sleep(0)
+    return np.vstack(parts)
 
 
 def _get_bge_reranker() -> object:
@@ -379,17 +488,22 @@ def _get_bge_reranker() -> object:
         # deploy .env flips to bfloat16 ONLY after the paired FAST --no-synth eval
         # (fp32 vs bf16 @ max_length 4096) confirms retrieval metrics neutral.
         dtype_name = os.getenv("KS_RERANK_DTYPE", "float32")
+        device = os.getenv("BGE_RERANKER_DEVICE", CONFIG.bge_reranker.device)
         model_kwargs = (
             {"torch_dtype": getattr(torch, dtype_name)} if dtype_name != "float32" else None
         )
-        model = CrossEncoder(
+        model = _load_hf_local_first(
+            CrossEncoder,
             CONFIG.bge_reranker.model_path,
-            device=CONFIG.bge_reranker.device,  # KS's GPU0/cuda:0, NOT pl's 3090
+            device=device,
             max_length=_RERANK_MAX_LENGTH,      # ★ score whole chunk, not first 512 tokens
             model_kwargs=model_kwargs,
         )
         # ★ Preflight smoke test: fail loud at load, not silently per-query (F18/F21).
-        score = model.predict([("preflight query", "preflight passage")])
+        score = model.predict(
+            [("preflight query", "preflight passage")],
+            show_progress_bar=False,
+        )
         log.info(
             "bge reranker preflight OK (model=%s, max_length=%d, dtype=%s, sample_score=%.4f)",
             CONFIG.bge_reranker.model_path,
@@ -476,9 +590,9 @@ def _bge_rerank_sync(
     if not documents:
         return []
     documents = _apply_rerank_pool_cap(documents, top_n)
-    with _model_activity():
+    with _slot_activity(_RERANK_IDLE):
         if _use_subprocess_reranker():
-            return _BGE_WORKER.rerank(
+            return _active_rerank_worker().rerank(
                 query,
                 documents,
                 top_n=top_n,

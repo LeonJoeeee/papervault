@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import re
+import threading
+import time
 from dataclasses import dataclass
 from html import unescape
 from html.parser import HTMLParser
@@ -241,6 +243,75 @@ def _annas_resolve_option(option: _AnnasOption, render: Callable) -> tuple[Optio
     return None, f"download refused: {option.source} resolver budget exhausted"
 
 
+_DEFAULT_ANNAS_BASE = "https://annas-archive.gl"
+_ANNAS_PROBE_THRESHOLD = 2
+_ANNAS_PROBE_TIMEOUT_S = 5.0
+_ANNAS_BROWSER_REPROBE_INTERVAL_S = 600.0
+_ANNAS_TRANSPORT_ERR_RE = re.compile(
+    r"ERR_CONNECTION_CLOSED|ERR_CONNECTION_RESET|ERR_CONNECTION_REFUSED"
+    r"|ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_TIMED_OUT|ERR_TIMED_OUT"
+    r"|ERR_TUNNEL_CONNECTION_FAILED|ERR_ADDRESS_UNREACHABLE|ERR_EMPTY_RESPONSE"
+    r"|ERR_HTTP2_PROTOCOL_ERROR|ERR_SSL_|ERR_CERT_"
+    r"|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN",
+    re.I,
+)
+_ANNAS_TRANSPORT_LOCK = threading.Lock()
+_ANNAS_TRANSPORT_FAILURES: dict[str, int] = {}
+_ANNAS_LAST_BROWSER_ATTEMPT: dict[str, float] = {}
+
+
+def _no_auth(req):
+    """Explicit no-op auth callable preventing requests from attaching .netrc credentials."""
+    return req
+
+
+def _annas_base_url() -> str:
+    """Resolve Anna's Archive HTTPS base URL (env-overridable via ANNAS_ARCHIVE_BASE_URL)."""
+    raw = os.environ.get("ANNAS_ARCHIVE_BASE_URL", "").strip().rstrip("/")
+    if not raw:
+        return _DEFAULT_ANNAS_BASE
+    parts = urlsplit(raw)
+    if parts.scheme != "https" or not parts.netloc:
+        log.warning("annas_archive: ignoring non-HTTPS or invalid ANNAS_ARCHIVE_BASE_URL=%r; using default", raw)
+        return _DEFAULT_ANNAS_BASE
+    return raw
+
+
+def _is_systemic_transport_error(exc: Exception) -> bool:
+    """True for network/TLS/DNS transport failures indicating an unreachable mirror,
+    distinct from selector timeouts, challenge pages, or HTTP-level refusals."""
+    if isinstance(exc, (ConnectionError, requests.exceptions.ConnectionError)):
+        return True
+    return bool(_ANNAS_TRANSPORT_ERR_RE.search(str(exc)))
+
+
+def _reset_annas_transport_state() -> None:
+    """Clear consecutive transport failure counters (for tests)."""
+    with _ANNAS_TRANSPORT_LOCK:
+        _ANNAS_TRANSPORT_FAILURES.clear()
+        _ANNAS_LAST_BROWSER_ATTEMPT.clear()
+
+
+def _probe_annas_reachable(base: str, timeout: float = _ANNAS_PROBE_TIMEOUT_S) -> tuple[bool, str]:
+    """Lightweight pre-browser reachability probe with zero cookies, .netrc, or API keys.
+
+    Any HTTP response (including 403/503 challenge pages) proves TCP+TLS+HTTP
+    reachability and clears degraded state immediately so transient outages lose
+    zero papers. Transport/DNS/TLS errors fail fast without spawning Chromium.
+    """
+    try:
+        requests.head(
+            f"{base}/",
+            timeout=timeout,
+            allow_redirects=False,
+            auth=_no_auth,
+            headers={"User-Agent": USER_AGENT},
+        )
+        return True, ""
+    except requests.RequestException as exc:
+        return False, type(exc).__name__
+
+
 def _try_annas_archive_api(paper: Paper) -> Optional[bytes]:
     """DOI lookup → md5 detail options → source resolver → PDF bytes.
 
@@ -267,10 +338,37 @@ def _try_annas_archive_api(paper: Paper) -> Optional[bytes]:
     StealthyFetcher = _load_stealthy_fetcher("annas_archive")
     if StealthyFetcher is None:
         return None
-    base = "https://annas-archive.gl"
+    base = _annas_base_url()
+
+    run_probe = False
+    now = time.monotonic()
+    with _ANNAS_TRANSPORT_LOCK:
+        degraded = _ANNAS_TRANSPORT_FAILURES.get(base, 0) >= _ANNAS_PROBE_THRESHOLD
+        if degraded:
+            last_attempt = _ANNAS_LAST_BROWSER_ATTEMPT.get(base, 0.0)
+            if (now - last_attempt) >= _ANNAS_BROWSER_REPROBE_INTERVAL_S:
+                # Periodic browser re-probe prevents permanent lockout when a mirror
+                # resets Python requests HEAD TLS handshakes while Chromium succeeds.
+                _ANNAS_LAST_BROWSER_ATTEMPT[base] = now
+            else:
+                run_probe = True
+    if run_probe:
+        reachable, probe_err = _probe_annas_reachable(base)
+        if not reachable:
+            log.warning(
+                "annas_archive[%s]: host %s unreachable on fast probe (%s); skipping browser launch",
+                paper.key, base, probe_err,
+            )
+            return None
+        with _ANNAS_TRANSPORT_LOCK:
+            _ANNAS_TRANSPORT_FAILURES[base] = 0
+
+    def _is_base_url(url: str) -> bool:
+        return url == base or url.startswith(base + "/")
 
     def render(url, selector):
         rendered_html = None
+        targets_base = _is_base_url(url)
 
         def capture(page):
             nonlocal rendered_html
@@ -285,9 +383,20 @@ def _try_annas_archive_api(paper: Paper) -> Optional[bytes]:
                 page_action=capture,
             )
         except Exception as exc:
+            if targets_base:
+                with _ANNAS_TRANSPORT_LOCK:
+                    if _is_systemic_transport_error(exc):
+                        _ANNAS_TRANSPORT_FAILURES[base] = _ANNAS_TRANSPORT_FAILURES.get(base, 0) + 1
+                        _ANNAS_LAST_BROWSER_ATTEMPT[base] = time.monotonic()
+                    else:
+                        # A non-transport exception breaks a consecutive transport-failure streak.
+                        _ANNAS_TRANSPORT_FAILURES[base] = 0
             log.warning("annas_archive[%s]: download refused: browser %s",
                         paper.key, type(exc).__name__)
             return None
+        if targets_base:
+            with _ANNAS_TRANSPORT_LOCK:
+                _ANNAS_TRANSPORT_FAILURES[base] = 0
         # Scrapling swallows callback failures, so validate capture and status.
         if rendered_html is None or response.status != 200:
             log.warning("annas_archive[%s]: download refused: page did not finish rendering "

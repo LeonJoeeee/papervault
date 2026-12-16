@@ -534,7 +534,8 @@ class SearchPipeline:
                                   year_max=plan.filters.get("year_max"), ranking_hint=plan.ranking_hint),
                     asyncio.to_thread(kg_local_search, plan.query, plan, view,
                                       embedding_loop=asyncio.get_running_loop()))
-        result = RetrievedSearch(copy.deepcopy(external), local, degraded, kg_ranks)
+        external_snapshot = await asyncio.to_thread(copy.deepcopy, external)
+        result = RetrievedSearch(external_snapshot, local, degraded, kg_ranks)
         trace.record("retrieval", external=len(external), local=len(local), kg=len(kg_ranks))
         return result
 

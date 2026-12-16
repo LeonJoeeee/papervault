@@ -20,7 +20,14 @@ from papervault.config import merge_v2_enabled, reopen_v2_enabled, terminal_v2_e
 logger = logging.getLogger(__name__)
 
 from .download_telemetry import enrich, manifest_lock
-from .models import DOWNLOAD_STATUS_PENDING, IdentityRecovery, Paper, base_key, normalize_title
+from .models import (
+    DOWNLOAD_STATUS_PENDING,
+    MIN_TXT_SERVE_BYTES,
+    IdentityRecovery,
+    Paper,
+    base_key,
+    normalize_title,
+)
 from .sources.inspire import merge_inspire_fields, retained_inspire_fields
 from .sources.identity import merge_source_identities
 from .state_v2 import Policy, TerminalState, after_status_write, retain_observed_restrictions
@@ -669,18 +676,95 @@ class Library:
             return False
 
     def flush_if_dirty(self, **kw) -> bool:
-        """Force-persist iff a debounced save left state dirty. Returns True if it wrote."""
-        if not self._index_dirty:
+        """Force-persist iff a debounced save left index dirty, OR a deferred
+        BibTeX projection is dirty and its cadence interval has elapsed."""
+        bib_due = (
+            self._bib_dirty
+            and (time.monotonic() - self._last_bib_save) >= self._bib_min_interval
+        )
+        if not self._index_dirty and not bib_due:
             return False
+        if not self._index_dirty:
+            self._check_writer()
+            from filelock import FileLock, Timeout
+            lock_timeout = kw.get("lock_timeout", 30.0)
+            lock_path = self.root / ".write.lock"
+            try:
+                write_lock = self._catalog_save_lock or FileLock(str(lock_path), timeout=lock_timeout)
+                with write_lock.acquire(timeout=lock_timeout):
+                    try:
+                        self._save_bib()
+                    except OSError:
+                        self._bib_dirty = True
+                        logger.warning(
+                            "BibTeX projection write failed; will retry on next save",
+                            exc_info=True,
+                        )
+                        return False
+                    else:
+                        self._last_bib_save = time.monotonic()
+                        self._bib_dirty = False
+                        return True
+            except Timeout as exc:
+                raise RuntimeError(f"library write lock timed out after {lock_timeout}s") from exc
         self.save(force=True, force_bib=False, **kw)
         return True
+
+    @staticmethod
+    def _scan_artifact_dir(directory: Path, suffix: str, *, min_bytes: int = 1) -> dict[str, str]:
+        """Single-pass scan mapping ``paper.key -> resolved_path`` for regular files >= min_bytes.
+
+        Avoids 200k+ per-paper stat()/Path.resolve() lstat walks when generating
+        ``library.bib`` on large vaults while staying byte-identical to
+        ``Path.resolve()`` (including symlink targets). Missing directories
+        return ``{}``; unexpected directory-level ``OSError`` (e.g. EIO/EMFILE)
+        propagates so ``_save_bib`` aborts instead of dropping all attachments.
+        """
+        result: dict[str, str] = {}
+        try:
+            resolved_dir = directory.resolve()
+            entries_cm = os.scandir(directory)
+        except FileNotFoundError:
+            return {}
+        with entries_cm as entries:
+            suffix_len = len(suffix)
+            for entry in entries:
+                name = entry.name
+                if not name.endswith(suffix) or len(name) <= suffix_len:
+                    continue
+                try:
+                    is_link = entry.is_symlink()
+                    st = entry.stat(follow_symlinks=True)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode) or st.st_size < min_bytes:
+                    continue
+                key = name[:-suffix_len]
+                if is_link:
+                    try:
+                        resolved = str(Path(entry.path).resolve())
+                    except OSError:
+                        continue
+                else:
+                    resolved = str(resolved_dir / name)
+                result[key] = resolved
+        return result
+
+    def _build_bib_artifact_index(self) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+        return (
+            self._scan_artifact_dir(self.pdfs_dir, ".pdf", min_bytes=1),
+            self._scan_artifact_dir(self.md_dir, ".md", min_bytes=1),
+            self._scan_artifact_dir(self.txt_dir, ".txt", min_bytes=MIN_TXT_SERVE_BYTES),
+        )
 
     def _save_bib(self) -> None:
         # Pass `library=self` so Paper.to_bibtex emits `file = {...}` fields
         # pointing to local PDFs / extracts for Zotero auto-attach on import.
         # Domain-quarantined papers are excluded — library.bib is a clean view
         # (no off-domain \cite keys leaking into the legal pool).
-        entries = [p.to_bibtex(library=self) for p in self._papers.values()
+        artifact_index = self._build_bib_artifact_index()
+        entries = [p.to_bibtex(library=self, _artifact_index=artifact_index)
+                   for p in self._papers.values()
                    if p.domain_status is None]
         _atomic_write(self.bib_path, "\n\n".join(entries) + "\n" if entries else "")
 

@@ -49,8 +49,9 @@ failures. Cancellation cannot establish that a synchronous executor has drained.
 The `intent` LLM role emits short API/BM25 `search_terms` and separate canonical
 scientific `kg_concepts` in one call; missing concepts default to normalized terms.
 Dual-track local retrieval combines **BM25 + PGVector chunks/entities/relations +
-Neo4j cross-facet topology + authority**. The full query and concepts are encoded
-with the local BGE-M3 embedder (running in an on-demand worker subprocess by
+Neo4j cross-facet topology + authority** (local BM25 uses a singleflight-deduplicated,
+1-snapshot cached exact-Okapi inverted index). The full query and concepts are encoded
+with the local BGE-M3 embedder (running in an on-demand embed worker subprocess by
 default; see [ADR-0015](adr/0015-on-demand-bge-worker-subprocess.md)) off the event
 loop. Chunks use the full query; entities and relations use query plus concept
 vectors. Per-track paper ranks fuse with specificity-weighted RRF, augmented by
@@ -108,10 +109,12 @@ extraction publication.
 
 **S2 — knowledge and query.** The framework spine is exactly
 `lightrag-hku==1.5.7`, with Neo4j graph and PostgreSQL KV/vector/doc-status stores.
-Local BGE-M3 embedding and BGE reranking run in an on-demand worker subprocess by
-default (`KS_BGE_WORKER_MODE=subprocess`; [ADR-0015](adr/0015-on-demand-bge-worker-subprocess.md)),
-keeping PyTorch and CUDA out of `papervault-mcp` and releasing idle GPU VRAM to
-`0 MiB` under `KS_BGE_IDLE_UNLOAD=1`. [ADR-0005](adr/0005-track-latest-lightrag-line-gated.md)
+Local BGE-M3 embedding and BGE reranking run in separate on-demand worker
+subprocesses by default (`KS_BGE_WORKER_MODE=subprocess`;
+[ADR-0015](adr/0015-on-demand-bge-worker-subprocess.md)), allowing independent CPU/GPU
+placement and idle timeouts (`KS_BGE_EMBED_IDLE_TIMEOUT` /
+`KS_BGE_RERANK_IDLE_TIMEOUT`), keeping PyTorch and CUDA out of `papervault-mcp`, and
+releasing idle GPU VRAM to `0 MiB` under `KS_BGE_IDLE_UNLOAD=1`. [ADR-0005](adr/0005-track-latest-lightrag-line-gated.md)
 requires exact-patch adapter guards, a port map, prompt-content gates, queue-deferral/
 recovery tests, ontology probe and FAST recall evidence for upgrades. Adapters
 preserve LightRAG reducers, ingress/owner arguments, deferred context, retirement
@@ -140,7 +143,8 @@ fallback, not a synthesis-quality measurement.
 
 All text LLM stages resolve through these nine roles via `PAPERVAULT_LLM_<ROLE>`
 as ordered `primary[,fallback...]` chains of concrete `ModelTarget` specs
-(`<model>[@<effort>|@thinking|@nothinking]`), validated per model family against
+(`<model>[@<effort>|@thinking|@nothinking]`) over pooled native `openai` SDK
+streaming clients, validated per model family against
 the transparent LLM Gateway catalog and omitting `max_tokens` on the wire unless
 explicitly configured; see
 [ADR-0012](adr/0012-direct-role-model-routing-and-glm-fallback.md),

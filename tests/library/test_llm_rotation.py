@@ -203,7 +203,7 @@ def test_gateway_on_returns_proxy_llm(monkeypatch):
     got = L.get_llm()                       # default library role → judge (3-tier)
     assert isinstance(got, FakeLLM)         # L.LLM is monkeypatched to FakeLLM by _reset
     assert got.kw == {
-        "model": "openai/glm-5.3-flash",
+        "model": "glm-5.3-flash",
         "base_url": "http://proxy:4000/v1",
         "api_key": "sk-test",
         "max_tokens": None,
@@ -215,7 +215,7 @@ def test_gateway_on_returns_proxy_llm(monkeypatch):
     # An explicit multi-target gate route preserves its output ceiling and parsed target chain.
     gate_spec = "glm-5.3-flash@high,gpt-6.1-terra@medium"
     cheap = L.get_llm(model=gate_spec, max_tokens=4096)
-    assert cheap.kw["model"] == "openai/glm-5.3-flash"
+    assert cheap.kw["model"] == "glm-5.3-flash"
     assert cheap.kw["max_tokens"] == 4096
     assert cheap.kw["targets"] == parse_targets(gate_spec)
     # cached: same (max_tokens, spec) → same object

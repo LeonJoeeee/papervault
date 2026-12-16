@@ -19,9 +19,14 @@ term-0 the A1 anchor leading each cycle). RRF reorders; round-robin guarantees.
 """
 from __future__ import annotations
 
+from collections import OrderedDict, defaultdict
 import logging
+import math
 import re
+import threading
 from typing import Any, Callable
+
+import numpy as np
 
 from ..models import normalize_title
 
@@ -73,9 +78,224 @@ def _node_key(node: dict) -> str:
     return f"_uid:{id(node)}"                              # all three empty → unique sentinel
 
 
+_BM25_K1 = 1.5
+_BM25_B = 0.75
+_BM25_EPSILON = 0.25
+# Keep at most 1 active corpus index (matching paper_library_client's maxsize=1
+# idiom) so catalog revisions immediately evict superseded posting tables.
+_BM25_CACHE_MAXSIZE = 1
+_BM25_CACHE_LOCK = threading.Lock()
+_BM25_CACHE: OrderedDict[Any, _OkapiInvertedIndex] = OrderedDict()
+
+
+class _InflightBuild:
+    __slots__ = ("event", "index")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.index: _OkapiInvertedIndex | None = None
+
+
+_BM25_INFLIGHT: dict[Any, _InflightBuild] = {}
+
+
+class _OkapiInvertedIndex:
+    """Exact Okapi BM25 inverted posting-list index (bit-identical to ``rank_bm25.BM25Okapi``).
+
+    Precomputes per-(term, doc) score contributions once per corpus snapshot so
+    each query token executes a single NumPy indexed add over matching docs
+    instead of scanning the full 30k-document corpus in Python.
+    """
+
+    __slots__ = ("corpus_size", "empty_vocab", "postings", "key_rank")
+
+    def __init__(
+        self,
+        corpus_size: int,
+        empty_vocab: bool,
+        postings: dict[str, tuple[np.ndarray, np.ndarray]],
+        key_rank: np.ndarray,
+    ) -> None:
+        self.corpus_size = corpus_size
+        self.empty_vocab = empty_vocab
+        self.postings = postings
+        self.key_rank = key_rank
+
+    @classmethod
+    def build(cls, pool: list[dict]) -> _OkapiInvertedIndex:
+        corpus_size = len(pool)
+        doc_lens = np.empty(corpus_size, dtype=np.int64)
+        raw_doc_ids: dict[str, list[int]] = defaultdict(list)
+        raw_tfs: dict[str, list[int]] = defaultdict(list)
+        total_tokens = 0
+
+        for idx, paper in enumerate(pool):
+            tokens = _tokenize(_paper_text(paper))
+            doc_len = len(tokens)
+            doc_lens[idx] = doc_len
+            total_tokens += doc_len
+            if doc_len:
+                freqs: dict[str, int] = {}
+                for word in tokens:
+                    freqs[word] = freqs.get(word, 0) + 1
+                for word, tf in freqs.items():
+                    raw_doc_ids[word].append(idx)
+                    raw_tfs[word].append(tf)
+
+        if total_tokens == 0 or not raw_doc_ids:
+            return cls(
+                corpus_size=corpus_size,
+                empty_vocab=True,
+                postings={},
+                key_rank=np.empty(0, dtype=np.int32),
+            )
+
+        avgdl = total_tokens / corpus_size
+        norm_base = _BM25_K1 * (1.0 - _BM25_B + _BM25_B * doc_lens / avgdl)
+
+        idf: dict[str, float] = {}
+        idf_sum = 0.0
+        negative_idfs: list[str] = []
+        for word, doc_ids in raw_doc_ids.items():
+            df = len(doc_ids)
+            val = math.log(corpus_size - df + 0.5) - math.log(df + 0.5)
+            idf[word] = val
+            idf_sum += val
+            if val < 0.0:
+                negative_idfs.append(word)
+        average_idf = idf_sum / len(idf)
+        eps = _BM25_EPSILON * average_idf
+        for word in negative_idfs:
+            idf[word] = eps
+
+        k1_plus_1 = _BM25_K1 + 1.0
+        postings: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        for word, doc_ids in raw_doc_ids.items():
+            w_idf = idf[word]
+            if w_idf == 0.0:
+                continue
+            d_arr = np.asarray(doc_ids, dtype=np.int32)
+            tf_arr = np.asarray(raw_tfs[word], dtype=np.int64)
+            contrib = w_idf * (tf_arr * k1_plus_1 / (tf_arr + norm_base[d_arr]))
+            postings[word] = (d_arr, contrib)
+
+        # Precompute total tiebreak order: ascending stable Paper.key, preserving
+        # original index order on identical keys (matches Python Timsort).
+        order = sorted(range(corpus_size), key=lambda i: pool[i].get("key") or "")
+        key_rank = np.empty(corpus_size, dtype=np.int32)
+        for rank, doc_idx in enumerate(order):
+            key_rank[doc_idx] = rank
+
+        return cls(
+            corpus_size=corpus_size,
+            empty_vocab=False,
+            postings=postings,
+            key_rank=key_rank,
+        )
+
+    def rank_terms(self, pool: list[dict], terms: list[str]) -> list[list[dict]]:
+        if self.empty_vocab:
+            return [[] for _ in terms]
+        scores = np.zeros(self.corpus_size, dtype=np.float64)
+        postings = self.postings
+        key_rank = self.key_rank
+        ranklists: list[list[dict]] = []
+        for term in terms:
+            tokens = _tokenize(term)
+            if not tokens:
+                ranklists.append([])
+                continue
+            scores.fill(0.0)
+            touched = False
+            for q in tokens:
+                entry = postings.get(q)
+                if entry is not None:
+                    d_arr, contrib = entry
+                    scores[d_arr] += contrib
+                    touched = True
+            if not touched:
+                ranklists.append([])
+                continue
+            pos = np.flatnonzero(scores > 0.0)
+            if pos.size == 0:
+                ranklists.append([])
+                continue
+            perm = np.lexsort((key_rank[pos], -scores[pos]))
+            ranklists.append([pool[i] for i in pos[perm].tolist()])
+        return ranklists
+
+
+def _corpus_cache_key(pool: list[dict]) -> tuple[tuple[Any, ...], ...]:
+    """Exact positional content key for ``pool`` reusing Python's cached str hashes."""
+    return tuple(
+        (
+            p.get("key") or "",
+            p.get("title") or "",
+            p.get("venue") or "",
+            p.get("abstract") or "",
+            tuple(p["authors"]) if isinstance(p.get("authors"), list) else (),
+            p.get("year") or "",
+        )
+        for p in pool
+    )
+
+
+def _corpus_cache_key_fallback(pool: list[dict]) -> tuple[tuple[str, str], ...]:
+    """Guaranteed-hashable fallback key if a caller supplies unhashable dict values."""
+    return tuple((str(p.get("key") or ""), _paper_text(p)) for p in pool)
+
+
+def _clear_bm25_cache() -> None:
+    """Clear the process-local BM25 inverted index cache (for tests/memory hygiene)."""
+    with _BM25_CACHE_LOCK:
+        _BM25_CACHE.clear()
+
+
+def _get_or_build_index(pool: list[dict]) -> _OkapiInvertedIndex:
+    cache_key: Any = _corpus_cache_key(pool)
+    while True:
+        inflight: _InflightBuild | None = None
+        mine: _InflightBuild | None = None
+        with _BM25_CACHE_LOCK:
+            try:
+                cached = _BM25_CACHE.get(cache_key)
+            except TypeError:
+                cache_key = _corpus_cache_key_fallback(pool)
+                cached = _BM25_CACHE.get(cache_key)
+            if cached is not None:
+                _BM25_CACHE.move_to_end(cache_key)
+                return cached
+            inflight = _BM25_INFLIGHT.get(cache_key)
+            if inflight is None:
+                mine = _InflightBuild()
+                _BM25_INFLIGHT[cache_key] = mine
+
+        if inflight is not None:
+            inflight.event.wait()
+            if inflight.index is not None:
+                return inflight.index
+            continue
+
+        assert mine is not None
+        try:
+            index = _OkapiInvertedIndex.build(pool)
+            mine.index = index
+            with _BM25_CACHE_LOCK:
+                _BM25_CACHE[cache_key] = index
+                _BM25_CACHE.move_to_end(cache_key)
+                while len(_BM25_CACHE) > _BM25_CACHE_MAXSIZE:
+                    _BM25_CACHE.popitem(last=False)
+            return index
+        finally:
+            with _BM25_CACHE_LOCK:
+                if _BM25_INFLIGHT.get(cache_key) is mine:
+                    _BM25_INFLIGHT.pop(cache_key, None)
+            mine.event.set()
+
+
 def bm25_per_term_ranklists(pool: list[dict], terms: list[str]) -> list[list[dict]]:
-    """Build ``BM25Okapi`` over ``pool`` ONCE; return one ranked node-ref list
-    per term.
+    """Build (or reuse cached) exact Okapi BM25 inverted index over ``pool``;
+    return one ranked node-ref list per term.
 
     Each list = the ``pool`` nodes with BM25 score > 0 for that term, sorted by
     ``(-score, node["key"])`` (DESC score, then ascending stable ``Paper.key`` —
@@ -85,40 +305,16 @@ def bm25_per_term_ranklists(pool: list[dict], terms: list[str]) -> list[list[dic
     Empty-token term (CJK / degenerate → ``_tokenize`` → ``[]``) → an EMPTY list
     (NEVER ``pool[:k]``). ``pool`` is the YEAR-ELIGIBLE library subset (==
     ``lib_corpus``). AUTHORITATIVE EMPTY-CORPUS GUARD: ``if not pool: return
-    [[] for _ in terms]`` — never construct ``BM25Okapi([])``. This helper
-    stamps NO field on any node; the returned lists hold ``pool`` node refs.
+    [[] for _ in terms]`` — never construct an index over an empty corpus. This
+    helper stamps NO field on any node; the returned lists hold ``pool`` node refs.
     """
     if not pool:
         return [[] for _ in terms]
 
-    # Lazy import: rank_bm25 not in critical paper-library paths.
-    from rank_bm25 import BM25Okapi
-
-    corpus = [_tokenize(_paper_text(p)) for p in pool]
-    # AUTHORITATIVE EMPTY-VOCAB GUARD: the ``if not pool`` guard above catches an
-    # empty corpus, but a NON-empty pool whose EVERY doc tokenizes to ``[]`` (an
-    # all-CJK / punctuation-only library with no years — None-year papers are
-    # always year-eligible, so they survive into lib_corpus) yields an empty
-    # global vocabulary. ``BM25Okapi`` then divides by ``len(self.idf)==0`` in
-    # ``_calc_idf`` (``average_idf = idf_sum / 0``) → ``ZeroDivisionError``, which
-    # is UNCAUGHT in the orchestrator and crashes the whole search_papers tool
-    # (a raw tool error, NOT the fail-closed ``{status:error}``). Degrade exactly
-    # like the empty-pool case: no votes, never a crash.
-    if not any(corpus):
+    index = _get_or_build_index(pool)
+    if index.empty_vocab:
         return [[] for _ in terms]
-    bm25 = BM25Okapi(corpus)
-
-    ranklists: list[list[dict]] = []
-    for term in terms:
-        tokens = _tokenize(term)
-        if not tokens:
-            ranklists.append([])              # empty-token term → no votes
-            continue
-        scores = bm25.get_scores(tokens)
-        scored = [(scores[i], pool[i]) for i in range(len(pool)) if scores[i] > 0]
-        # (-score, key): DESC score, then ascending stable Paper.key tiebreak.
-        scored.sort(key=lambda sn: (-sn[0], sn[1].get("key") or ""))
-        ranklists.append([n for _s, n in scored])
+    ranklists = index.rank_terms(pool, terms)
 
     logger.info(
         "bm25_per_term_ranklists: corpus=%d, terms=%d, per-term hits=%s",

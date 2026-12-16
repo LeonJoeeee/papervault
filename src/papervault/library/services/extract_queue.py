@@ -145,7 +145,7 @@ class ExtractQueue:
             recover_completions, self.library, exclude_keys=pending_identity or None)
         if recovered["recovered"]:
             async with concurrency.lib_write_lock:
-                await asyncio.to_thread(self.library.save, force=True, durable=True)
+                await asyncio.to_thread(self.library.save, force=True, force_bib=False, durable=True)
         self._started = True
 
         from ..extract import pdf_probe
@@ -332,7 +332,7 @@ class ExtractQueue:
             recovered = await asyncio.to_thread(recover_completions, self.library, key=key)
             if recovered["recovered"]:
                 async with concurrency.lib_write_lock:
-                    await asyncio.to_thread(self.library.save, force=True, durable=True)
+                    await asyncio.to_thread(self.library.save, force=True, force_bib=False, durable=True)
         if not self.library.has_pdf(key):
             log.warning(
                 "extract queue: %s has no PDF, dropping (download chain bug?)",
@@ -376,8 +376,11 @@ class ExtractQueue:
 
         async with concurrency.lib_write_lock:
             # Drain-flush (issue #34): mid-burst saves ride the debounce; the item
-            # that empties the queue forces the flush so nothing stays dirty.
-            await asyncio.to_thread(self.library.save, force=self._queue.qsize() == 0)
+            # that empties the queue forces the authoritative catalog/index flush
+            # while keeping library.bib on PAPERVAULT_BIB_MIN_INTERVAL_S cadence.
+            await asyncio.to_thread(
+                self.library.save, force=self._queue.qsize() == 0, force_bib=False,
+            )
 
         # 3. Optional on_success chain. Pre-route-B this fed the
         # insight queue; post-route-B production wiring sets on_success

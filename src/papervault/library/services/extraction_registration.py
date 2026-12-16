@@ -101,7 +101,7 @@ def begin_extraction(paper, library, source: bytes, *, engine="mineru2.5-pro",
             # Acquisition can correct identity before its queue's final save.
             # Commit that state before binding evidence to a catalog revision;
             # the same durable boundary makes JSON crash recovery coherent.
-            library.save(force=True, durable=True)
+            library.save(force=True, force_bib=False, durable=True)
         record = backend.persisted.get(paper.key) if backend else None
         if backend:
             if record is None:

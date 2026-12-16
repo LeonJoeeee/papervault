@@ -624,7 +624,7 @@ async def test_gateway_retries_stream_truncated_then_succeeds(tmp_path, monkeypa
     ])
     pool = KeyPool(tmp_path / "unused.json")
     with caplog.at_level("WARNING", logger="papervault.knowledge.store.llm"):
-        assert await pool.complete("ping") == "Hello"
+        assert await pool.complete("ping", model="gpt-6.3-astra@xhigh") == "Hello"
     assert len(created) == 2
     assert any("transient" in r.getMessage() and "retrying" in r.getMessage() for r in caplog.records)
 
@@ -633,7 +633,7 @@ async def test_gateway_retries_5xx_then_succeeds(tmp_path, monkeypatch, _instant
     _gateway_mode(monkeypatch)
     created = _install_sequenced_stream_client(monkeypatch, [_FakeError(502), list(_HELLO_STREAM)])
     pool = KeyPool(tmp_path / "unused.json")
-    assert await pool.complete("ping") == "Hello"
+    assert await pool.complete("ping", model="gpt-6.3-astra@xhigh") == "Hello"
     assert len(created) == 2
 
 
@@ -642,7 +642,7 @@ async def test_gateway_does_not_retry_4xx(tmp_path, monkeypatch, _instant_gatewa
     created = _install_sequenced_stream_client(monkeypatch, [_FakeError(400), list(_HELLO_STREAM)])
     pool = KeyPool(tmp_path / "unused.json")
     with pytest.raises(_FakeError):
-        await pool.complete("ping")
+        await pool.complete("ping", model="gpt-6.3-astra@xhigh")
     assert len(created) == 1
 
 
@@ -652,7 +652,7 @@ async def test_gateway_transient_retries_exhaust_then_raise(tmp_path, monkeypatc
         [httpx.ReadTimeout("t")], [httpx.ReadTimeout("t")], [httpx.ReadTimeout("t")], list(_HELLO_STREAM)])
     pool = KeyPool(tmp_path / "unused.json")
     with pytest.raises(llm_mod.StreamTruncated):
-        await pool.complete("ping")
+        await pool.complete("ping", model="gpt-6.3-astra@xhigh")
     assert len(created) == 3          # retries(2) + 1, the 4th (good) outcome is never reached
 
 
@@ -664,7 +664,7 @@ async def test_gateway_retry_stays_inside_the_wall_clock_budget(tmp_path, monkey
     created = _install_sequenced_stream_client(monkeypatch, [_FakeError(503), list(_HELLO_STREAM)])
     pool = KeyPool(tmp_path / "unused.json")
     with pytest.raises(_FakeError):
-        await pool.complete("ping")
+        await pool.complete("ping", model="gpt-6.3-astra@xhigh")
     assert len(created) == 1
 
 
@@ -757,7 +757,7 @@ async def test_retry_not_started_when_the_budget_is_nearly_spent(tmp_path, monke
     monkeypatch.setattr(llm_mod, "AsyncOpenAI", _Fake)
     pool = KeyPool(tmp_path / "unused.json")
     with pytest.raises(_FakeError):
-        await pool.complete("ping")
+        await pool.complete("ping", model="gpt-6.3-astra@xhigh")
     assert len(created) == 1
 
 
@@ -1435,7 +1435,7 @@ async def test_retries_zero_disables_inner_gateway_retries(
     _gateway_mode(monkeypatch)
     created = _install_sequenced_stream_client(monkeypatch, [_FakeError(503), list(_HELLO_STREAM)])
     with pytest.raises(_FakeError):
-        await KeyPool(tmp_path / "unused.json").complete("ping", retries=0)
+        await KeyPool(tmp_path / "unused.json").complete("ping", model="gpt-6.3-astra@xhigh", retries=0)
     assert len(created) == 1
 
 
@@ -1510,3 +1510,108 @@ async def test_direct_multi_target_fails_over_on_upstream_token_expired_without_
     assert seen == ["gpt-6.1-terra", "relay-glm-5.3"]
     saved = json.loads(keys_file.read_text())
     assert not saved[0].get("disabled")
+
+
+async def test_gateway_3hop_fails_over_past_disabled_model_400_with_quota_cooldown(
+    tmp_path, monkeypatch, _instant_gateway_backoff,
+):
+    """If Tier 2 is disabled upstream (HTTP 400 已被网关禁用), advance to Tier 3 instead of aborting."""
+    _gateway_mode(monkeypatch)
+    clock = [5000.0]
+    monkeypatch.setattr(llm_mod.time, "monotonic", lambda: clock[0])
+
+    class _Quota429(Exception):
+        status_code = 429
+
+    class _Disabled400(Exception):
+        status_code = 400
+
+    created = _install_sequenced_stream_client(
+        monkeypatch,
+        [
+            _Quota429("Zhipu 1310 weekly limit reached"),
+            _Disabled400(
+                "litellm.BadRequestError: Litellm_proxyException - 模型 glm-5.4 已被网关禁用（企业侧多出、当前不使用）"
+            ),
+            list(_HELLO_STREAM),
+            list(_HELLO_STREAM),
+        ],
+    )
+    pool = KeyPool(tmp_path / "unused.json")
+    route_spec = "glm-5.4@max,relay-glm-5.4@max,gpt-6.1-terra@high"
+    assert await pool.complete("c1", model=route_spec) == "Hello"
+    assert await pool.complete("c2", model=route_spec) == "Hello"
+    assert [c["model"] for c in created] == [
+        "glm-5.4",
+        "relay-glm-5.4",
+        "gpt-6.1-terra",
+        "gpt-6.1-terra",
+    ]
+    # Both exhausted GLM and disabled relay receive the 600s quota cooldown, not 120s.
+    assert llm_mod.is_model_cooled_down("glm-5.4", now=5300.0)
+    assert not llm_mod.is_model_cooled_down("glm-5.4", now=5601.0)
+    assert llm_mod.is_model_cooled_down("relay-glm-5.4", now=5300.0)
+    assert not llm_mod.is_model_cooled_down("relay-glm-5.4", now=5601.0)
+
+
+async def test_synth_two_target_honors_caller_timeout_above_default_build_budget(
+    tmp_path, monkeypatch,
+):
+    """Explicit 840s synth timeout must not be clamped to the 480s default build budget."""
+    _gateway_mode(monkeypatch)
+    monkeypatch.setattr(llm_mod, "_GW_RETRY_BUDGET_S", 480.0)
+    monkeypatch.setattr(llm_mod, "_CLIENT_TIMEOUT", 900.0)
+    clock = [1000.0]
+    monkeypatch.setattr(llm_mod.time, "monotonic", lambda: clock[0])
+
+    # 1. Under default 480s build budget, Tier 1 still gets 588s (70% of 840s) for deep synth,
+    #    and a fast Tier 1 error (5s) leaves 835s (not 475s) for Tier 2 relay fallback.
+    seen_fast_fail: list[tuple[str, float | None]] = []
+
+    class _AuthExpired(Exception):
+        status_code = 401
+
+    async def fake_fast_fail(client, model, messages, attempt_kwargs, leg_timeout):
+        seen_fast_fail.append((model, leg_timeout))
+        if model == "gpt-6.3-astra":
+            clock[0] += 5.0
+            raise _AuthExpired('ChatgptException - {"error": {"code": "token_expired"}}')
+        return llm_mod._Collected("relay-fast-ok", None, "stop")
+
+    monkeypatch.setattr(llm_mod, "_create_completion_bounded", fake_fast_fail)
+    out1 = await KeyPool(tmp_path / "unused.json").complete(
+        "ping",
+        model="gpt-6.3-astra@xhigh,relay-gpt-6.3-astra@xhigh",
+        timeout=840.0,
+        retries=0,
+    )
+    assert out1 == "relay-fast-ok"
+    assert seen_fast_fail[0] == ("gpt-6.3-astra", pytest.approx(588.0))
+    assert seen_fast_fail[1] == ("relay-gpt-6.3-astra", pytest.approx(835.0))
+
+    # 2. With prod-sized retry budget (1800s), a hung Tier 1 times out at 588s and fails over
+    #    to Tier 2 with the remaining 252s.
+    llm_mod.clear_fallback_cooldowns()
+    monkeypatch.setattr(llm_mod, "_GW_RETRY_BUDGET_S", 1800.0)
+    clock[0] = 2000.0
+    seen_hang: list[tuple[str, float | None]] = []
+
+    async def fake_hang(client, model, messages, attempt_kwargs, leg_timeout):
+        seen_hang.append((model, leg_timeout))
+        if model == "gpt-6.3-astra":
+            clock[0] += float(leg_timeout or 0.0)
+            raise openai.APITimeoutError(
+                request=httpx.Request("POST", "http://gw.example/v1/chat/completions")
+            )
+        return llm_mod._Collected("relay-hang-ok", None, "stop")
+
+    monkeypatch.setattr(llm_mod, "_create_completion_bounded", fake_hang)
+    out2 = await KeyPool(tmp_path / "unused.json").complete(
+        "ping",
+        model="gpt-6.3-astra@xhigh,relay-gpt-6.3-astra@xhigh",
+        timeout=840.0,
+        retries=0,
+    )
+    assert out2 == "relay-hang-ok"
+    assert seen_hang[0] == ("gpt-6.3-astra", pytest.approx(588.0))
+    assert seen_hang[1] == ("relay-gpt-6.3-astra", pytest.approx(252.0))

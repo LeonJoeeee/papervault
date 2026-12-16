@@ -40,7 +40,7 @@ deployment host's CST (UTC+08:00) timezone.
 | Unit | Schedule | Operation |
 | --- | --- | --- |
 | `papervault-export.timer` | Hourly at **:17**, `OnCalendar=*:17` | Export PostgreSQL to the canonical `index.json` with `--verify`. The operational test refreshed the file and used 7 s CPU; this is separate from the 8 s wall-clock cutover export above. |
-| `papervault-db-backup.timer` | Nightly at **03:23** | `pg_dump -Fc papervault_catalog` to `/home/leon/backups/papervault-db/`, with **14-day retention**. The first dump was 28 MB. |
+| `papervault-db-backup.timer` | Nightly at **03:23** | `pg_dump -Fc papervault_catalog` to `/data/paper-vault/backups/db/`, with **14-day retention** (relocated off `/home/leon/backups/papervault-db/` onto `/data` on 2026-12-16). The first dump was 28 MB. |
 
 The JSON index is an hourly projection, not a second authority; ordinary PostgreSQL
 saves do not rewrite it. Deferred items remain: adjudication of the 21 identity

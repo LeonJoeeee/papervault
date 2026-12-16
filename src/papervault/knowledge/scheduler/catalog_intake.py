@@ -23,13 +23,36 @@ OUTPUT_ROLES = (*BACKEND_ROLES, "tombstones")
 
 def effective_embedding_contract() -> dict:
     from papervault.knowledge.config import CONFIG
+    from papervault.knowledge.store.bge_worker import embed_backend_mode, is_cpu_device
 
-    return {"schema_version": 1, "model": CONFIG.bge_m3.model_path,
-            "dimension": 1024, "max_length": 8192, "use_fp16": True,
-            "representation": "BGEM3FlagModel.encode:dense_vecs:cosine",
-            "implementation_sha256": hashlib.sha256(
-                Path(__file__).parents[1].joinpath("store/lightrag_init.py").read_bytes()).hexdigest(),
-            "packages": {name: metadata.version(name) for name in ("FlagEmbedding", "transformers", "torch")}}
+    backend = embed_backend_mode()
+    device = os.getenv("BGE_M3_DEVICE", CONFIG.bge_m3.device)
+    use_fp16 = not is_cpu_device(device)
+    representation = (
+        "AutoModel.cls:dense_vecs:cosine"
+        if backend == "automodel"
+        else "BGEM3FlagModel.encode:dense_vecs:cosine"
+    )
+    store_dir = Path(__file__).parents[1].joinpath("store")
+    impl_hash = hashlib.sha256()
+    impl_hash.update(store_dir.joinpath("lightrag_init.py").read_bytes())
+    impl_hash.update(b"\0")
+    impl_hash.update(store_dir.joinpath("bge_worker.py").read_bytes())
+    pkg_names = (
+        ("transformers", "torch")
+        if backend == "automodel"
+        else ("FlagEmbedding", "transformers", "torch")
+    )
+    return {
+        "schema_version": 1,
+        "model": CONFIG.bge_m3.model_path,
+        "dimension": 1024,
+        "max_length": 8192,
+        "use_fp16": use_fp16,
+        "representation": representation,
+        "implementation_sha256": impl_hash.hexdigest(),
+        "packages": {name: metadata.version(name) for name in pkg_names},
+    }
 
 
 def effective_distill_recipe() -> dict:

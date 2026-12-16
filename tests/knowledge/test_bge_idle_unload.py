@@ -26,6 +26,8 @@ class FakeReranker:
 def idle_models(monkeypatch):
     monkeypatch.setattr(models, "_IDLE_UNLOAD_ENABLED", True, raising=False)
     monkeypatch.setattr(models, "_IDLE_UNLOAD_TIMEOUT", 0.02, raising=False)
+    monkeypatch.setattr(models, "_EMBED_IDLE_TIMEOUT", None, raising=False)
+    monkeypatch.setattr(models, "_RERANK_IDLE_TIMEOUT", None, raising=False)
     monkeypatch.setattr(models, "_BGE_MODEL", None)
     monkeypatch.setattr(models, "_BGE_RERANKER", None)
     loads = {"embed": 0, "rerank": 0}
@@ -47,9 +49,9 @@ def idle_models(monkeypatch):
     monkeypatch.setattr(models, "_get_bge_model", get_embed)
     monkeypatch.setattr(models, "_get_bge_reranker", get_rerank)
     yield loads, emptied
-    timer = getattr(models, "_IDLE_UNLOAD_TIMER", None)
-    if timer is not None:
-        timer.cancel()
+    for slot in (models._EMBED_IDLE, models._RERANK_IDLE):
+        with slot.lock:
+            slot.cancel_timer_locked()
 
 
 def test_idle_timer_unloads_both_models_and_next_calls_reload(idle_models):
@@ -58,6 +60,9 @@ def test_idle_timer_unloads_both_models_and_next_calls_reload(idle_models):
     assert asyncio.run(models._bge_rerank("q", ["doc"]))[0]["index"] == 0
     assert loads == {"embed": 1, "rerank": 1}
     assert emptied.wait(2), "idle timer did not release the CUDA cache"
+    deadline = time.monotonic() + 2.0
+    while (models._BGE_MODEL is not None or models._BGE_RERANKER is not None) and time.monotonic() < deadline:
+        time.sleep(0.01)
     assert models._BGE_MODEL is None
     assert models._BGE_RERANKER is None
     models._bge_encode_sync(["again"])

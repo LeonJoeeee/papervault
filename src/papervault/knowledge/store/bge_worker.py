@@ -24,6 +24,7 @@ and so `main()` can redirect fd 1 -> fd 2 before any ML library is imported.
 from __future__ import annotations
 
 import atexit
+import inspect
 import io
 import json
 import logging
@@ -45,10 +46,67 @@ _MAX_PAYLOAD_BYTES = 512 * 1024 * 1024
 _EMBED_DIM = 1024
 _PIPE_WRITE_CHUNK = 4096
 _DEATH_FD_ENV = "_KS_BGE_WORKER_DEATH_FD"
+_WORKER_ROLE_ENV = "_KS_BGE_WORKER_ROLE"
 _DEFAULT_EMBED_TIMEOUT_S = 180.0
 _DEFAULT_RERANK_TIMEOUT_S = 600.0
 _DEFAULT_PING_TIMEOUT_S = 30.0
+_DEFAULT_CPU_EMBED_THREADS = 6
+_CUDA_EMBED_MAX_BATCH_TOKENS = 16384
+_CPU_EMBED_MAX_BATCH_TOKENS = 4096
 _UNSET = object()
+
+
+def embed_backend_mode() -> str:
+    """Embedding backend (`automodel` default, or `flagembedding` rollback)."""
+    raw = os.getenv("KS_BGE_EMBED_BACKEND", "automodel").strip().lower()
+    if not raw:
+        return "automodel"
+    if raw not in ("automodel", "flagembedding"):
+        log.warning(
+            "Invalid KS_BGE_EMBED_BACKEND=%r (expected 'automodel' or 'flagembedding'); "
+            "using 'automodel'",
+            raw,
+        )
+        return "automodel"
+    return raw
+
+
+def is_cpu_device(device: str | None) -> bool:
+    """Return True when ``device`` targets CPU execution."""
+    return (device or "").strip().lower() == "cpu"
+
+
+def _read_positive_int_env(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw)
+        if value <= 0:
+            raise ValueError("must be positive")
+        return value
+    except ValueError:
+        log.warning("Invalid %s=%r; using default %d", name, raw, default)
+        return default
+
+
+def _is_cuda_oom(exc: RuntimeError) -> bool:
+    return (
+        "out of memory" in str(exc).lower()
+        or any(cls.__name__ == "OutOfMemoryError" for cls in type(exc).__mro__)
+    )
+
+
+def _cuda_empty_cache_best_effort() -> None:
+    """Release cached PyTorch CUDA allocator blocks without importing torch."""
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:  # noqa: BLE001 — best-effort cache drop
+        pass
 
 
 def _read_timeout_env(name: str, default: float) -> float | None:
@@ -221,34 +279,42 @@ def read_frame(
 # Shared rerank OOM-retry helper (used by both worker and in-process fallback)
 # ---------------------------------------------------------------------------
 
+def _predict_supports_kwarg(model: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(model.predict)
+    except (TypeError, ValueError):
+        return False
+    return kwarg in sig.parameters or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
 def predict_with_oom_retry(model: Any, pairs: list[tuple[str, str]], initial_batch_size: int) -> Any:
     """CrossEncoder.predict with CUDA-OOM survival (Fix B).
 
     Starts at `initial_batch_size` (clamped >= 1) and on a CUDA OOM RuntimeError
-    empties the CUDA cache and steps down through smaller power-of-two batch sizes
+    exits the exception frame (releasing GPU tensors bound in the traceback),
+    empties the CUDA cache, and steps down through smaller power-of-two batch sizes
     (32->16->8->4->2->1). Non-OOM errors propagate immediately. If even batch_size=1
-    OOMs, re-raise the last OOM.
+    OOMs, re-raise that OOM.
     """
-    last = None
     initial = max(1, int(initial_batch_size))
     ladder = list(dict.fromkeys([initial, *(b for b in (32, 16, 8, 4, 2, 1) if b < initial)]))
-    for bs in ladder:
+    extra_kwargs = (
+        {"show_progress_bar": False}
+        if _predict_supports_kwarg(model, "show_progress_bar")
+        else {}
+    )
+    for idx, bs in enumerate(ladder):
+        is_last = idx == len(ladder) - 1
         try:
-            return model.predict(pairs, batch_size=bs)
+            return model.predict(pairs, batch_size=bs, **extra_kwargs)
         except RuntimeError as e:  # torch.cuda.OutOfMemoryError is a RuntimeError subclass
-            is_oom = (
-                "out of memory" in str(e).lower()
-                or any(cls.__name__ == "OutOfMemoryError" for cls in type(e).__mro__)
-            )
-            if not is_oom:
+            if not _is_cuda_oom(e) or is_last:
                 raise
-            last = e
-            try:
-                import torch
-                torch.cuda.empty_cache()
-            except Exception:  # noqa: BLE001 — best-effort cache drop
-                pass
-    raise last
+        # Outside `except`: traceback frames and their GPU tensors are now eligible for release.
+        _cuda_empty_cache_best_effort()
+    raise AssertionError("unreachable: ladder is non-empty")
 
 
 # ---------------------------------------------------------------------------
@@ -256,10 +322,16 @@ def predict_with_oom_retry(model: Any, pairs: list[tuple[str, str]], initial_bat
 # ---------------------------------------------------------------------------
 
 class _BGEWorkerClient:
-    """Thread-safe lifecycle & RPC manager for the local BGE worker subprocess."""
+    """Thread-safe lifecycle & RPC manager for a local BGE worker subprocess."""
 
-    def __init__(self, *, module_name: str = "papervault.knowledge.store.bge_worker") -> None:
+    def __init__(
+        self,
+        *,
+        module_name: str = "papervault.knowledge.store.bge_worker",
+        role: str = "shared",
+    ) -> None:
         self._module_name = module_name
+        self._role = role
         self._io_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
@@ -267,6 +339,10 @@ class _BGEWorkerClient:
         self._next_id = 0
         self._shutdown_epoch = 0
         self._closing_count = 0
+
+    @property
+    def role(self) -> str:
+        return self._role
 
     @property
     def pid(self) -> int | None:
@@ -280,15 +356,36 @@ class _BGEWorkerClient:
         proc = self._proc
         return proc is not None and proc.poll() is None
 
+    def _effective_device(self) -> str:
+        if self._role == "embed":
+            return os.getenv("BGE_M3_DEVICE", "cuda:0")
+        if self._role == "rerank":
+            return os.getenv("BGE_RERANKER_DEVICE", "cuda:0")
+        return os.getenv("BGE_M3_DEVICE", "cuda:0")
+
     def _build_env(self, *, death_fd: int) -> dict[str, str]:
-        return {
+        env = {
             **os.environ,
             "MALLOC_ARENA_MAX": "2",
-            "OMP_NUM_THREADS": "1",
-            "OPENBLAS_NUM_THREADS": "1",
             "TOKENIZERS_PARALLELISM": "false",
             _DEATH_FD_ENV: str(death_fd),
+            _WORKER_ROLE_ENV: self._role,
         }
+        if self._role == "embed" and is_cpu_device(self._effective_device()):
+            cpu_threads = str(
+                _read_positive_int_env("KS_BGE_EMBED_CPU_THREADS", _DEFAULT_CPU_EMBED_THREADS)
+            )
+            # Hide GPUs completely so a CPU embed worker never initializes a CUDA context (0 MiB VRAM).
+            env["CUDA_VISIBLE_DEVICES"] = ""
+            env["OMP_NUM_THREADS"] = cpu_threads
+            env["OPENBLAS_NUM_THREADS"] = cpu_threads
+            env["MKL_NUM_THREADS"] = cpu_threads
+            env["TORCH_NUM_THREADS"] = cpu_threads
+        else:
+            env["OMP_NUM_THREADS"] = "1"
+            env["OPENBLAS_NUM_THREADS"] = "1"
+            env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        return env
 
     def _close_death_pipe(self) -> None:
         """Close the parent-death pipe write end at most once (thread-safe)."""
@@ -336,7 +433,7 @@ class _BGEWorkerClient:
         with self._state_lock:
             self._death_w = death_w
         self._proc = proc
-        log.info("spawned BGE worker subprocess (pid=%d)", proc.pid)
+        log.info("spawned BGE %s worker subprocess (pid=%d)", self._role, proc.pid)
         return proc
 
     @staticmethod
@@ -591,8 +688,8 @@ class _BGEWorkerClient:
                     pass
             if was_alive:
                 log.info(
-                    "BGE worker subprocess shut down cleanly (pid=%d, rc=%s)",
-                    proc.pid, proc.returncode,
+                    "BGE %s worker subprocess shut down cleanly (pid=%d, rc=%s)",
+                    self._role, proc.pid, proc.returncode,
                 )
             return was_alive
         finally:
@@ -641,19 +738,32 @@ class _BGEWorkerClient:
                 self._closing_count -= 1
 
 
-_DEFAULT_WORKER = _BGEWorkerClient()
+_EMBED_WORKER = _BGEWorkerClient(role="embed")
+_RERANK_WORKER = _BGEWorkerClient(role="rerank")
+_DEFAULT_WORKER = _EMBED_WORKER
+
+
+def get_embed_worker() -> _BGEWorkerClient:
+    """Return the process-wide BGE embed worker client singleton."""
+    return _EMBED_WORKER
+
+
+def get_rerank_worker() -> _BGEWorkerClient:
+    """Return the process-wide BGE rerank worker client singleton."""
+    return _RERANK_WORKER
 
 
 def get_default_worker() -> _BGEWorkerClient:
-    """Return the process-wide BGE worker client singleton."""
+    """Return the default (embed) BGE worker client singleton for legacy callers."""
     return _DEFAULT_WORKER
 
 
 def _atexit_shutdown() -> None:
-    try:
-        _DEFAULT_WORKER.shutdown(timeout=5.0, force_if_busy=True)
-    except Exception:  # noqa: BLE001 — never fail interpreter exit
-        pass
+    for worker in (_EMBED_WORKER, _RERANK_WORKER):
+        try:
+            worker.shutdown(timeout=5.0, force_if_busy=True)
+        except Exception:  # noqa: BLE001 — never fail interpreter exit
+            pass
 
 
 atexit.register(_atexit_shutdown)
@@ -699,7 +809,10 @@ class _FakeRerankModel:
     """Lightweight deterministic reranker enabled ONLY when KS_BGE_WORKER_TEST_FAKE=1."""
 
     def predict(
-        self, pairs: list[tuple[str, str]], batch_size: int = 32
+        self,
+        pairs: list[tuple[str, str]],
+        batch_size: int = 32,
+        show_progress_bar: bool = False,
     ) -> Any:
         import numpy as np
 
@@ -708,6 +821,10 @@ class _FakeRerankModel:
         for query, doc in pairs:
             if query == "__TEST_RAISE__" or doc == "__TEST_RAISE__":
                 raise ValueError("simulated worker rerank failure")
+            if query.startswith("__TEST_SLEEP__:"):
+                time.sleep(float(query.split(":", 1)[1]))
+            elif doc.startswith("__TEST_SLEEP__:"):
+                time.sleep(float(doc.split(":", 1)[1]))
             if doc.startswith("score="):
                 scores.append(float(doc.split("=", 1)[1].split()[0]))
                 continue
@@ -716,6 +833,190 @@ class _FakeRerankModel:
             overlap = len(q_words & d_words) / max(1, len(q_words))
             scores.append(float(overlap))
         return np.array(scores, dtype=np.float32)
+
+
+def _resolve_local_hf_snapshot(model_path: str) -> str | None:
+    """Resolve a HuggingFace repo ID to its cached local snapshot directory with zero network I/O."""
+    if os.path.isdir(model_path):
+        return model_path
+    try:
+        from huggingface_hub import snapshot_download
+
+        local_dir = snapshot_download(model_path, local_files_only=True)
+        if local_dir and os.path.isdir(local_dir):
+            return local_dir
+    except Exception:  # noqa: BLE001 — cache miss or offline hub error falls back below
+        pass
+    return None
+
+
+def _load_hf_local_first(loader: Any, model_path: str, **kwargs: Any) -> Any:
+    """Load strictly from the resolved local HF snapshot first (zero network I/O when cached).
+
+    Passing a local snapshot directory prevents Transformers 4.57+ from making auxiliary
+    Hub HTTP probes (`model_info`, `adapter_config.json`, `additional_chat_templates`).
+    Falls back to online Hub download when the cache is missing or incomplete (including
+    Transformers' `AttributeError` on partial caches with config but missing weights).
+    """
+    is_explicit_local_dir = os.path.isdir(model_path)
+    local_source = _resolve_local_hf_snapshot(model_path)
+    if local_source is not None:
+        try:
+            return loader(local_source, local_files_only=True, **kwargs)
+        except (OSError, ValueError, AttributeError):
+            if is_explicit_local_dir:
+                raise
+    else:
+        try:
+            return loader(model_path, local_files_only=True, **kwargs)
+        except (OSError, ValueError, AttributeError):
+            if is_explicit_local_dir:
+                raise
+    return loader(model_path, local_files_only=False, **kwargs)
+
+
+def _apply_torch_num_threads() -> None:
+    raw = os.getenv("TORCH_NUM_THREADS", "").strip()
+    if not raw:
+        return
+    try:
+        n = int(raw)
+        if n > 0:
+            import torch
+            torch.set_num_threads(n)
+    except Exception:  # noqa: BLE001 — best-effort thread pinning
+        pass
+
+
+class _AutoModelDenseEmbedder:
+    """Direct transformers AutoModel dense embedder for BAAI/bge-m3.
+
+    Computes normalized CLS embeddings (numerically identical to
+    ``BGEM3FlagModel.encode()['dense_vecs']``) without FlagEmbedding's unused
+    sparse/ColBERT heads, tqdm log spam, or its OOM-probe double forward pass.
+    """
+
+    def __init__(self, model_path: str, device: str) -> None:
+        from transformers import AutoModel, AutoTokenizer
+
+        _apply_torch_num_threads()
+        self.device = device
+        self.use_fp16 = not is_cpu_device(device)
+        self.max_batch_tokens = (
+            _CPU_EMBED_MAX_BATCH_TOKENS if is_cpu_device(device) else _CUDA_EMBED_MAX_BATCH_TOKENS
+        )
+        self.tokenizer = _load_hf_local_first(AutoTokenizer.from_pretrained, model_path)
+        model = _load_hf_local_first(AutoModel.from_pretrained, model_path)
+        if self.use_fp16:
+            model = model.half()
+        model.to(device)
+        model.eval()
+        self.model = model
+
+    def _encode_microbatch(self, batch_texts: list[str], max_length: int) -> Any:
+        import torch
+
+        encoded = self.tokenizer(
+            batch_texts,
+            padding=True,
+            truncation=True,
+            max_length=max_length,
+            return_tensors="pt",
+        )
+        encoded = {k: v.to(self.device) for k, v in encoded.items()}
+        with torch.inference_mode():
+            outputs = self.model(**encoded)
+            cls_emb = outputs.last_hidden_state[:, 0]
+            cls_emb = torch.nn.functional.normalize(cls_emb, p=2, dim=-1)
+            return cls_emb.float().cpu().numpy()
+
+    def _encode_group_with_oom_retry(self, group: list[str], max_length: int) -> Any:
+        import numpy as np
+
+        try:
+            return self._encode_microbatch(group, max_length)
+        except RuntimeError as exc:
+            if not _is_cuda_oom(exc) or len(group) <= 1:
+                raise
+        # Outside `except`: failed forward-pass tensors bound in exc.__traceback__ are freed
+        # BEFORE emptying CUDA cache and retrying smaller sub-batches.
+        _cuda_empty_cache_best_effort()
+        mid = len(group) // 2
+        left = self._encode_group_with_oom_retry(group[:mid], max_length)
+        right = self._encode_group_with_oom_retry(group[mid:], max_length)
+        return np.vstack([left, right])
+
+    def _measure_token_lengths(self, texts: list[str], max_length: int) -> list[int]:
+        tokenizer = getattr(self, "tokenizer", None)
+        if tokenizer is not None:
+            encoded = tokenizer(
+                texts,
+                add_special_tokens=True,
+                truncation=True,
+                max_length=max_length,
+                padding=False,
+            )
+            return [max(1, len(ids)) for ids in encoded["input_ids"]]
+        return [min(max_length, max(1, len(t))) for t in texts]
+
+    def encode(
+        self,
+        texts: list[str],
+        batch_size: int = 32,
+        max_length: int = 8192,
+    ) -> dict[str, Any]:
+        import numpy as np
+
+        if not texts:
+            return {"dense_vecs": np.empty((0, _EMBED_DIM), dtype=np.float32)}
+
+        max_bs = max(1, int(batch_size))
+        tok_lengths = self._measure_token_lengths(texts, max_length)
+        # Group by exact token length (ascending) to minimize padding waste, then unsort back.
+        order = sorted(range(len(texts)), key=lambda idx: tok_lengths[idx])
+
+        # Build exact token-budgeted micro-batches (never exceeds max_batch_tokens for multi-item batches).
+        batches: list[list[str]] = []
+        current: list[str] = []
+        current_max_tok = 0
+        for orig_idx in order:
+            text = texts[orig_idx]
+            tok_len = tok_lengths[orig_idx]
+            next_max_tok = max(current_max_tok, tok_len)
+            if current and (
+                len(current) >= max_bs
+                or next_max_tok * (len(current) + 1) > self.max_batch_tokens
+            ):
+                batches.append(current)
+                current = [text]
+                current_max_tok = tok_len
+            else:
+                current.append(text)
+                current_max_tok = next_max_tok
+        if current:
+            batches.append(current)
+
+        parts = [self._encode_group_with_oom_retry(batch, max_length) for batch in batches]
+        packed = np.vstack(parts).astype(np.float32, copy=False)
+        out = np.empty_like(packed)
+        for sorted_pos, orig_idx in enumerate(order):
+            out[orig_idx] = packed[sorted_pos]
+        return {"dense_vecs": out}
+
+
+def build_embed_model(model_path: str, device: str) -> Any:
+    """Construct the configured local BGE-M3 dense embedder (automodel or flagembedding)."""
+    backend = embed_backend_mode()
+    if backend == "flagembedding":
+        _apply_torch_num_threads()
+        from FlagEmbedding import BGEM3FlagModel
+
+        return BGEM3FlagModel(
+            model_path,
+            use_fp16=not is_cpu_device(device),
+            devices=[device],
+        )
+    return _AutoModelDenseEmbedder(model_path, device)
 
 
 class _WorkerState:
@@ -733,18 +1034,17 @@ class _WorkerState:
             _emit_test_stdout_noise("load_embedder")
             self.embed_model = _FakeEmbedModel()
             return self.embed_model
-        from FlagEmbedding import BGEM3FlagModel
         from papervault.knowledge.config import CONFIG
 
         started = time.perf_counter()
-        self.embed_model = BGEM3FlagModel(
-            CONFIG.bge_m3.model_path,
-            use_fp16=True,
-            devices=[CONFIG.bge_m3.device],
-        )
+        device = os.getenv("BGE_M3_DEVICE", CONFIG.bge_m3.device)
+        backend = embed_backend_mode()
+        self.embed_model = build_embed_model(CONFIG.bge_m3.model_path, device)
         log.info(
-            "bge embedder loaded in %.3fs (worker pid=%d)",
+            "bge embedder loaded in %.3fs (backend=%s, device=%s, worker pid=%d)",
             time.perf_counter() - started,
+            backend,
+            device,
             os.getpid(),
         )
         return self.embed_model
@@ -762,19 +1062,26 @@ class _WorkerState:
 
         started = time.perf_counter()
         dtype_name = os.getenv("KS_RERANK_DTYPE", "float32")
+        device = os.getenv("BGE_RERANKER_DEVICE", CONFIG.bge_reranker.device)
         model_kwargs = (
             {"torch_dtype": getattr(torch, dtype_name)} if dtype_name != "float32" else None
         )
-        model = CrossEncoder(
+        model = _load_hf_local_first(
+            CrossEncoder,
             CONFIG.bge_reranker.model_path,
-            device=CONFIG.bge_reranker.device,
+            device=device,
             max_length=max_length,
             model_kwargs=model_kwargs,
         )
-        score = model.predict([("preflight query", "preflight passage")])
+        score = model.predict(
+            [("preflight query", "preflight passage")],
+            show_progress_bar=False,
+        )
+        _cuda_empty_cache_best_effort()
         log.info(
-            "bge reranker preflight OK (model=%s, max_length=%d, dtype=%s, sample_score=%.4f)",
+            "bge reranker preflight OK (model=%s, device=%s, max_length=%d, dtype=%s, sample_score=%.4f)",
             CONFIG.bge_reranker.model_path,
+            device,
             max_length,
             next(model.model.parameters()).dtype,
             float(score[0]),
@@ -839,6 +1146,7 @@ def _execute_request(
                 "id": req_id,
                 "ok": True,
                 "pid": os.getpid(),
+                "role": os.getenv(_WORKER_ROLE_ENV, "shared"),
                 "embed_loaded": state.embed_model is not None,
                 "rerank_loaded": state.rerank_model is not None,
             },
@@ -858,10 +1166,13 @@ def _execute_request(
             dense = np.empty((0, _EMBED_DIM), dtype=np.float32)
         else:
             model = state.get_embedder()
-            result = model.encode(texts, batch_size=batch_size, max_length=max_length)
-            dense = np.ascontiguousarray(result["dense_vecs"], dtype=np.float32)
-            if dense.ndim == 1:
-                dense = dense.reshape(1, -1)
+            try:
+                result = model.encode(texts, batch_size=batch_size, max_length=max_length)
+                dense = np.ascontiguousarray(result["dense_vecs"], dtype=np.float32)
+                if dense.ndim == 1:
+                    dense = dense.reshape(1, -1)
+            finally:
+                _cuda_empty_cache_best_effort()
         raw = dense.tobytes()
         return (
             {
@@ -887,7 +1198,10 @@ def _execute_request(
             return {"id": req_id, "ok": True, "results": []}, b"", True
         model = state.get_reranker(max_length=max_length)
         pairs = [(query, d) for d in documents]
-        scores = predict_with_oom_retry(model, pairs, initial_batch_size=batch_size)
+        try:
+            scores = predict_with_oom_retry(model, pairs, initial_batch_size=batch_size)
+        finally:
+            _cuda_empty_cache_best_effort()
         ranked = sorted(range(len(documents)), key=lambda i: float(scores[i]), reverse=True)
         if top_n:
             ranked = ranked[: int(top_n)]

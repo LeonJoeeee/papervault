@@ -35,28 +35,32 @@ from papervault.knowledge.store import bge_worker, lightrag_init
 
 @pytest.fixture
 def isolated_worker(monkeypatch):
-    """Provide a fresh, isolated _BGEWorkerClient wired into lightrag_init with fake models."""
+    """Provide fresh, isolated embed + rerank worker clients wired into lightrag_init."""
     monkeypatch.setenv("KS_BGE_WORKER_MODE", "subprocess")
     monkeypatch.setenv("KS_BGE_WORKER_TEST_FAKE", "1")
     monkeypatch.delenv("KS_BGE_WORKER_TEST_NOISY_STDOUT", raising=False)
 
-    worker = bge_worker._BGEWorkerClient()
-    monkeypatch.setattr(lightrag_init, "_BGE_WORKER", worker)
+    embed_worker = bge_worker._BGEWorkerClient(role="embed")
+    rerank_worker = bge_worker._BGEWorkerClient(role="rerank")
+    monkeypatch.setattr(lightrag_init, "_EMBED_WORKER", embed_worker)
+    monkeypatch.setattr(lightrag_init, "_RERANK_WORKER", rerank_worker)
     monkeypatch.setattr(lightrag_init, "_BGE_MODEL", None)
     monkeypatch.setattr(lightrag_init, "_BGE_RERANKER", None)
     monkeypatch.setattr(lightrag_init, "_IDLE_UNLOAD_ENABLED", False)
     monkeypatch.setattr(lightrag_init, "_IDLE_UNLOAD_TIMEOUT", 600.0)
+    monkeypatch.setattr(lightrag_init, "_EMBED_IDLE_TIMEOUT", None)
+    monkeypatch.setattr(lightrag_init, "_RERANK_IDLE_TIMEOUT", None)
     monkeypatch.setattr(lightrag_init, "_EMBED_SEM", None)
     monkeypatch.setattr(lightrag_init, "_RERANK_SEM", None)
     lightrag_init.reset_rerank_failures(reset_sem=True)
 
-    yield worker
+    yield embed_worker
 
-    timer = lightrag_init._IDLE_UNLOAD_TIMER
-    if timer is not None:
-        timer.cancel()
-        lightrag_init._IDLE_UNLOAD_TIMER = None
-    worker.shutdown(timeout=5.0, force_if_busy=True)
+    for slot in (lightrag_init._EMBED_IDLE, lightrag_init._RERANK_IDLE):
+        with slot.lock:
+            slot.cancel_timer_locked()
+    embed_worker.shutdown(timeout=5.0, force_if_busy=True)
+    rerank_worker.shutdown(timeout=5.0, force_if_busy=True)
 
 
 # ---------------------------------------------------------------------------
@@ -173,11 +177,12 @@ assert v2.shape == (1, 1024) and v2.dtype == np.float32
 r2 = asyncio.run(li._bge_rerank("async probe", ["none", "async probe match"], top_n=1))
 assert r2[0]["index"] == 1
 
-# Wait for idle unload to terminate the worker without touching torch.
+# Wait for idle unload to terminate both workers without touching torch.
 deadline = time.monotonic() + 5.0
-while li._BGE_WORKER.is_running() and time.monotonic() < deadline:
+while (li._EMBED_WORKER.is_running() or li._RERANK_WORKER.is_running()) and time.monotonic() < deadline:
     time.sleep(0.02)
-assert not li._BGE_WORKER.is_running(), "idle unload did not shut down worker"
+assert not li._EMBED_WORKER.is_running(), "idle unload did not shut down embed worker"
+assert not li._RERANK_WORKER.is_running(), "idle unload did not shut down rerank worker"
 
 # Explicitly shut down after another call too.
 v3 = li._bge_encode_sync(["post-reload"])
@@ -273,16 +278,19 @@ def test_subprocess_error_propagation_and_rerank_failure_counter(isolated_worker
     assert lightrag_init._bge_encode_sync(["after error"]).shape == (1, 1024)
 
     # Async _bge_rerank catches worker failure, bumps rerank_failure_count, logs LOUD, returns [].
+    rerank_worker = lightrag_init._RERANK_WORKER
     assert lightrag_init.rerank_failure_count() == 0
     with caplog.at_level(logging.ERROR, logger="ks.store.lightrag_init"):
         out = asyncio.run(lightrag_init._bge_rerank("__TEST_RAISE__", ["d0", "d1"]))
     assert out == []
     assert lightrag_init.rerank_failure_count() == 1
     assert any("bge rerank FAILED" in r.getMessage() for r in caplog.records)
-    # Worker remains healthy on the same PID.
-    assert isolated_worker.pid == pid
+    # Rerank worker remains healthy on its own PID, independent from embed worker.
+    rerank_pid = rerank_worker.pid
+    assert rerank_pid is not None and rerank_pid != pid
     ok = asyncio.run(lightrag_init._bge_rerank("hello", ["world", "hello world"], top_n=1))
     assert ok[0]["index"] == 1
+    assert rerank_worker.pid == rerank_pid
 
 
 def test_concurrent_threads_serialize_cleanly_over_worker_pipes(isolated_worker):
@@ -327,9 +335,9 @@ def test_idle_unload_terminates_and_reaps_worker_and_respawns(isolated_worker, m
     assert proc1.poll() is not None
     assert proc1.returncode == 0
 
-    # Next call respawns a fresh worker with a new PID.
-    res = lightrag_init._bge_rerank_sync("q", ["score=0.4 a", "score=0.9 b"], top_n=1)
-    assert res[0]["index"] == 1
+    # Next call respawns a fresh embed worker with a new PID.
+    arr = lightrag_init._bge_encode_sync(["respawned"])
+    assert arr.shape == (1, 1024)
     pid2 = isolated_worker.pid
     assert pid2 is not None and pid2 != pid1
 
@@ -453,11 +461,11 @@ def test_queued_request_aborts_instead_of_respawning_during_shutdown(isolated_wo
 
     t_queued = threading.Thread(target=run_queued)
     t_queued.start()
-    # Wait until the queued thread has entered _model_activity() and is blocked on _io_lock.
+    # Wait until the queued thread has entered _slot_activity() and is blocked on _io_lock.
     deadline = time.monotonic() + 5.0
-    while lightrag_init._IDLE_UNLOAD_ACTIVE < 2 and time.monotonic() < deadline:
+    while lightrag_init._EMBED_IDLE.active < 2 and time.monotonic() < deadline:
         time.sleep(0.005)
-    assert lightrag_init._IDLE_UNLOAD_ACTIVE == 2
+    assert lightrag_init._EMBED_IDLE.active == 2
     time.sleep(0.03)  # Ensure t_queued has snapshotted _shutdown_epoch and blocked on _io_lock.
 
     assert lightrag_init.shutdown_bge_worker(timeout=0.05) is True
@@ -570,9 +578,9 @@ def test_unload_bge_models_skips_active_call_even_when_idle_unload_disabled(
     )
     worker_thread.start()
     deadline = time.monotonic() + 5.0
-    while lightrag_init._IDLE_UNLOAD_ACTIVE < 1 and time.monotonic() < deadline:
+    while lightrag_init._EMBED_IDLE.active < 1 and time.monotonic() < deadline:
         time.sleep(0.005)
-    assert lightrag_init._IDLE_UNLOAD_ACTIVE == 1
+    assert lightrag_init._EMBED_IDLE.active == 1
 
     started = time.monotonic()
     unloaded = lightrag_init.unload_bge_models(force=False)
@@ -584,8 +592,8 @@ def test_unload_bge_models_skips_active_call_even_when_idle_unload_disabled(
     worker_thread.join(timeout=5.0)
     assert not worker_thread.is_alive()
     assert len(results) == 1 and results[0].shape == (1, 1024)
-    assert lightrag_init._IDLE_UNLOAD_ACTIVE == 0
-    assert lightrag_init._IDLE_UNLOAD_TIMER is None
+    assert lightrag_init._EMBED_IDLE.active == 0
+    assert lightrag_init._EMBED_IDLE.timer is None
 
     # Once idle, explicit unload succeeds and reaps the worker cleanly.
     assert lightrag_init.unload_bge_models(force=False) is True
@@ -727,3 +735,260 @@ def test_invalid_worker_mode_warns_and_defaults_to_subprocess(monkeypatch, caplo
         mode = lightrag_init._worker_mode()
     assert mode == "subprocess"
     assert any("Invalid KS_BGE_WORKER_MODE" in r.getMessage() for r in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# 7. Split embed/rerank isolation, independent idle timers, CPU slicing, contract
+# ---------------------------------------------------------------------------
+
+def test_slow_rerank_does_not_block_concurrent_embed(isolated_worker):
+    """Separate embed and rerank subprocesses eliminate head-of-line blocking."""
+    rerank_worker = lightrag_init._RERANK_WORKER
+    # Warm up both workers so we measure pure concurrent execution.
+    assert lightrag_init._bge_encode_sync(["warm"]).shape == (1, 1024)
+    assert lightrag_init._bge_rerank_sync("q", ["score=0.5 a"], top_n=1)[0]["index"] == 0
+    assert isolated_worker.pid != rerank_worker.pid
+
+    rerank_done = threading.Event()
+    rerank_out: list = []
+
+    def slow_rerank():
+        rerank_out.append(
+            lightrag_init._bge_rerank_sync("__TEST_SLEEP__:1.2", ["score=0.9 doc"], top_n=1)
+        )
+        rerank_done.set()
+
+    t = threading.Thread(target=slow_rerank)
+    t.start()
+    time.sleep(0.1)  # let rerank enter its 1.2s worker sleep
+    t0 = time.monotonic()
+    arr = lightrag_init._bge_encode_sync(["fast interactive embed"])
+    embed_elapsed = time.monotonic() - t0
+    assert arr.shape == (1, 1024)
+    assert embed_elapsed < 0.6, f"embed waited on slow rerank ({embed_elapsed:.2f}s)"
+    assert not rerank_done.is_set(), "rerank should still be running when fast embed finished"
+
+    t.join(timeout=5.0)
+    assert len(rerank_out) == 1
+
+
+def test_independent_rerank_idle_unload_runs_despite_active_embed_and_skips_parent_gc(
+    isolated_worker, monkeypatch
+):
+    """Continuous embed traffic must not prevent GPU reranker idle exit, and worker unload skips gc.collect."""
+    rerank_worker = lightrag_init._RERANK_WORKER
+    monkeypatch.setattr(lightrag_init, "_IDLE_UNLOAD_ENABLED", True)
+    monkeypatch.setattr(lightrag_init, "_EMBED_IDLE_TIMEOUT", 60.0)
+    monkeypatch.setattr(lightrag_init, "_RERANK_IDLE_TIMEOUT", 0.05)
+
+    gc_calls = {"n": 0}
+    real_gc = lightrag_init.gc.collect
+
+    def spy_gc():
+        gc_calls["n"] += 1
+        return real_gc()
+
+    monkeypatch.setattr(lightrag_init.gc, "collect", spy_gc)
+
+    lightrag_init._bge_encode_sync(["ingest-1"])
+    lightrag_init._bge_rerank_sync("q", ["score=0.8 a"], top_n=1)
+    assert isolated_worker.is_running() and rerank_worker.is_running()
+
+    # Keep embedding periodically while rerank stays idle -> rerank must still unload!
+    deadline = time.monotonic() + 3.0
+    while rerank_worker.is_running() and time.monotonic() < deadline:
+        lightrag_init._bge_encode_sync(["ingest-keepalive"])
+        time.sleep(0.02)
+
+    assert not rerank_worker.is_running(), "rerank worker did not unload independently"
+    assert isolated_worker.is_running(), "embed worker should remain warm under its own timeout"
+    assert gc_calls["n"] == 0, "subprocess worker unload must not trigger full-heap parent gc.collect()"
+
+
+def test_worker_env_isolates_cpu_embed_from_cuda_and_sets_threads(monkeypatch):
+    monkeypatch.setenv("BGE_M3_DEVICE", "cpu")
+    monkeypatch.setenv("KS_BGE_EMBED_CPU_THREADS", "6")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    embed_client = bge_worker._BGEWorkerClient(role="embed")
+    embed_env = embed_client._build_env(death_fd=99)
+    assert embed_env["CUDA_VISIBLE_DEVICES"] == ""
+    assert embed_env["OMP_NUM_THREADS"] == "6"
+    assert embed_env["OPENBLAS_NUM_THREADS"] == "6"
+    assert embed_env["TORCH_NUM_THREADS"] == "6"
+    assert embed_env[bge_worker._WORKER_ROLE_ENV] == "embed"
+
+    monkeypatch.setenv("BGE_RERANKER_DEVICE", "cuda:0")
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    rerank_client = bge_worker._BGEWorkerClient(role="rerank")
+    rerank_env = rerank_client._build_env(death_fd=99)
+    assert rerank_env["CUDA_VISIBLE_DEVICES"] == "1"
+    assert rerank_env["OMP_NUM_THREADS"] == "1"
+    assert rerank_env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+    assert rerank_env[bge_worker._WORKER_ROLE_ENV] == "rerank"
+
+
+def test_cpu_embed_slicing_yields_semaphore_to_interactive_caller(monkeypatch):
+    """On CPU, bulk _bge_embed slices across _EMBED_SEM so interactive embeds interleave."""
+    monkeypatch.setenv("BGE_M3_DEVICE", "cpu")
+    monkeypatch.setenv("KS_BGE_CPU_SLICE_MAX_CHARS", "100")
+    monkeypatch.setenv("KS_BGE_CPU_SLICE_MAX_TEXTS", "2")
+    monkeypatch.setattr(lightrag_init, "_EMBED_OFFLOAD", True)
+    monkeypatch.setattr(lightrag_init, "_EMBED_SEM", None)
+
+    order: list[str] = []
+    first_slice_started = threading.Event()
+    allow_first_slice = threading.Event()
+
+    def fake_encode(texts):
+        tag = "interactive" if texts == ["short-query"] else f"bulk:{len(texts)}"
+        order.append(tag)
+        if len(order) == 1:
+            first_slice_started.set()
+            assert allow_first_slice.wait(2.0)
+        return np.ones((len(texts), 4), dtype=np.float32)
+
+    monkeypatch.setattr(lightrag_init, "_bge_encode_sync", fake_encode)
+
+    async def drive():
+        bulk_texts = ["x" * 60 for _ in range(6)]  # 6 x 60 chars -> 6 slices under max_chars=100
+        bulk_task = asyncio.create_task(lightrag_init._bge_embed(bulk_texts))
+        await asyncio.to_thread(first_slice_started.wait, 2.0)
+        inter_task = asyncio.create_task(lightrag_init._bge_embed(["short-query"]))
+        await asyncio.sleep(0.01)  # let inter_task queue on _EMBED_SEM
+        allow_first_slice.set()
+        inter_res = await inter_task
+        bulk_res = await bulk_task
+        return inter_res, bulk_res
+
+    inter_res, bulk_res = asyncio.run(drive())
+    assert inter_res.shape == (1, 4)
+    assert bulk_res.shape == (6, 4)
+    assert "interactive" in order
+    assert order.index("interactive") < len(order) - 1, f"interactive starved until end: {order}"
+
+
+def test_effective_embedding_contract_reflects_backend_device_and_both_files(monkeypatch):
+    from papervault.knowledge.scheduler.catalog_intake import effective_embedding_contract
+    from papervault.store.knowledge import retrieval_contract
+
+    monkeypatch.setenv("KS_BGE_EMBED_BACKEND", "automodel")
+    monkeypatch.setenv("BGE_M3_DEVICE", "cpu")
+    cpu_auto = effective_embedding_contract()
+    assert cpu_auto["use_fp16"] is False
+    assert cpu_auto["representation"] == "AutoModel.cls:dense_vecs:cosine"
+    assert set(cpu_auto["packages"]) == {"transformers", "torch"}
+    # Passes store/knowledge.py schema validator.
+    assert retrieval_contract({
+        "output_contract": {"full_text": {"required": ["chunks_vdb"]}},
+        "embedding_contract": cpu_auto,
+    }) == cpu_auto
+
+    monkeypatch.setenv("KS_BGE_EMBED_BACKEND", "flagembedding")
+    monkeypatch.setenv("BGE_M3_DEVICE", "cuda:0")
+    gpu_flag = effective_embedding_contract()
+    assert gpu_flag["use_fp16"] is True
+    assert gpu_flag["representation"] == "BGEM3FlagModel.encode:dense_vecs:cosine"
+    assert "FlagEmbedding" in gpu_flag["packages"]
+    assert cpu_auto != gpu_flag
+
+
+def test_automodel_embedder_unsorts_length_grouped_outputs_and_survives_oom():
+    """Verify length-sorted batching restores input order, releases failed tensors, and obeys exact token budgets."""
+    import gc
+    import weakref
+
+    class _DummyTensor:
+        pass
+
+    embedder = bge_worker._AutoModelDenseEmbedder.__new__(bge_worker._AutoModelDenseEmbedder)
+    embedder.max_batch_tokens = 10
+    # Fake tokenizer where every character is 2 tokens (simulating dense CJK/math).
+    embedder.tokenizer = lambda texts, **kw: {"input_ids": [[1] * (len(t) * 2) for t in texts]}
+    oom_triggered = {"n": 0}
+    refs: list[weakref.ref] = []
+    seen_batches: list[list[str]] = []
+
+    def fake_microbatch(batch_texts, max_length):
+        seen_batches.append(list(batch_texts))
+        gc.collect()
+        assert sum(r() is not None for r in refs) == 0, "OOM retry retained failed-batch locals"
+        if len(batch_texts) > 1 and oom_triggered["n"] == 0:
+            oom_triggered["n"] += 1
+            holder = _DummyTensor()
+            refs.append(weakref.ref(holder))
+            raise RuntimeError("CUDA out of memory")
+        return np.array([[float(len(t)), 1.0] for t in batch_texts], dtype=np.float32)
+
+    embedder._encode_microbatch = fake_microbatch
+    # Token lengths: 12, 4, 4, 2 -> "aaaaaa"(12) must be isolated; ("bb","cc","a") -> max 4 * 3 = 12 > 10 so split!
+    texts = ["aaaaaa", "bb", "cc", "a"]
+    out = embedder.encode(texts, batch_size=4, max_length=512)["dense_vecs"]
+    assert oom_triggered["n"] == 1
+    assert out.shape == (4, 2)
+    assert [out[i, 0] for i in range(4)] == [float(len(t)) for t in texts]
+    # Every multi-item micro-batch respects max_batch_tokens=10 under exact tokenizer lengths.
+    for batch in seen_batches:
+        if len(batch) > 1:
+            assert max(len(t) * 2 for t in batch) * len(batch) <= 10
+
+
+def test_predict_with_oom_retry_releases_failed_frame_tensors_before_retry():
+    import gc
+    import weakref
+
+    class _DummyTensor:
+        pass
+
+    refs: list[weakref.ref] = []
+
+    class _OomModel:
+        def predict(self, pairs, batch_size=32, show_progress_bar=False):
+            gc.collect()
+            assert sum(r() is not None for r in refs) == 0, "rerank OOM retry retained failed locals"
+            if batch_size > 1:
+                holder = _DummyTensor()
+                refs.append(weakref.ref(holder))
+                raise RuntimeError("CUDA out of memory")
+            return np.array([0.5] * len(pairs), dtype=np.float32)
+
+    scores = bge_worker.predict_with_oom_retry(_OomModel(), [("q", "d")], initial_batch_size=4)
+    assert list(scores) == [0.5]
+
+
+def test_load_hf_local_first_falls_back_on_partial_cache_attribute_error(monkeypatch):
+    calls: list[tuple[str, bool]] = []
+    monkeypatch.setattr(bge_worker, "_resolve_local_hf_snapshot", lambda model_path: "/tmp/fake-snap")
+
+    def fake_loader(source, *, local_files_only):
+        calls.append((source, local_files_only))
+        if local_files_only:
+            raise AttributeError("'NoneType' object has no attribute 'endswith'")
+        return "loaded-online"
+
+    assert bge_worker._load_hf_local_first(fake_loader, "BAAI/bge-m3") == "loaded-online"
+    assert calls == [("/tmp/fake-snap", True), ("BAAI/bge-m3", False)]
+
+
+def test_construct_graph_uses_small_embed_batch_on_cpu(tmp_path, monkeypatch):
+    from papervault.knowledge.store import graph
+    import lightrag.kg.shared_storage as shared
+
+    monkeypatch.setenv("BGE_M3_DEVICE", "cpu")
+    monkeypatch.delenv("KS_EMBED_BATCH_NUM", raising=False)
+    monkeypatch.setattr(graph, "assert_safe_workspace", lambda: "l0_probe")
+    monkeypatch.setattr(graph, "apply_ks_extraction_prompt", lambda **kw: None)
+
+    class ConfiguredRAG:
+        def __init__(self, **kwargs):
+            self.options = kwargs
+
+        async def initialize_storages(self):
+            pass
+
+    async def initialize_status():
+        pass
+
+    monkeypatch.setattr(graph, "LightRAG", ConfiguredRAG)
+    monkeypatch.setattr(shared, "initialize_pipeline_status", initialize_status)
+    rag = asyncio.run(graph._construct_graph(working_dir=str(tmp_path)))
+    assert rag.options["embedding_batch_num"] == 2

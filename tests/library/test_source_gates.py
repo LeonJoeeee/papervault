@@ -180,9 +180,16 @@ def test_observer_context_is_nested_request_scoped_and_breaker_skip_is_explicit(
 
 @pytest.mark.parametrize("backend", ["ads", "core"])
 def test_unconfigured_adapter_is_observed_as_skipped_without_degradation(monkeypatch, backend):
-    async def no_pace(*args):
-        pass
-    monkeypatch.setattr(search, "_pace", no_pace)
+    pace_calls = []
+
+    async def spy_pace(*args):
+        pace_calls.append(args)
+
+    async def fail_run_fetch(*args):
+        raise AssertionError("_run_fetch must not be called for an unconfigured adapter")
+
+    monkeypatch.setattr(search, "_pace", spy_pace)
+    monkeypatch.setattr(search, "_run_fetch", fail_run_fetch)
     monkeypatch.delenv("ADS_API_TOKEN", raising=False)
     monkeypatch.delenv("CORE_API_KEY", raising=False)
     search._breaker_reset()
@@ -190,6 +197,7 @@ def test_unconfigured_adapter_is_observed_as_skipped_without_degradation(monkeyp
     with search.observe_source_gates(events.append):
         assert asyncio.run(search._fetch_one_backend(
             "term", backend, 5, term_idx=0, degraded_map=degraded)) == []
+    assert pace_calls == []
     assert degraded == {}
     assert (events[0].status, events[0].code, events[0].retryability) == (
         "skipped", "unconfigured", "permanent")

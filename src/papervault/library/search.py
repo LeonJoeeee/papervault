@@ -716,6 +716,19 @@ async def _fetch_one_backend(
     if skip_open_circuit():
         return []
     backend_fn = globals()[f"search_{backend_name}"]
+    # Direct adapters return [] when optional API credentials are unset. Short-circuit
+    # BEFORE pacing, admission, or search-fetch thread submission so unconfigured
+    # backends never sleep in _pace or occupy executor slots; injected test backends
+    # (whose module differs) still execute normally.
+    if (
+        ((backend_name == "ads" and not os.environ.get("ADS_API_TOKEN"))
+         or (backend_name == "core" and not os.environ.get("CORE_API_KEY", "").strip()))
+        and getattr(backend_fn, "__module__", None) == f"papervault.library.sources.{backend_name}"
+    ):
+        observe("skipped", error=BackendDegraded(
+            "Source unconfigured", code="unconfigured", retryability="permanent",
+        ))
+        return []
     fn_kwargs = {"max_results": max_n}
     if backend_name == "arxiv":
         fn_kwargs["sort_by_recency"] = sort_by_recency
@@ -772,20 +785,7 @@ async def _fetch_one_backend(
         observe("degraded", error=failure)
         return []
     _breaker_record_success(backend_name)
-    # Direct adapters retain their historical [] for missing configuration.
-    # Mark these no-HTTP outcomes explicitly, while allowing injected backends
-    # (whose module differs) to report their own genuine zero-hit success.
-    unconfigured = (
-        ((backend_name == "ads" and not os.environ.get("ADS_API_TOKEN"))
-         or (backend_name == "core" and not os.environ.get("CORE_API_KEY", "").strip()))
-        and getattr(backend_fn, "__module__", None) == f"papervault.library.sources.{backend_name}"
-    )
-    if unconfigured:
-        observe("skipped", error=BackendDegraded(
-            "Source unconfigured", code="unconfigured", retryability="permanent",
-        ))
-    else:
-        observe("success", hit_count=len(raw))
+    observe("success", hit_count=len(raw))
     for i, d in enumerate(results):
         d["_source_origin"] = "external"
         d["term_idx"] = term_idx

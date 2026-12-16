@@ -85,6 +85,170 @@ def test_bm25_equal_score_tiebreak_orders_by_ascending_key():
     assert [n["key"] for n in out[0]] == ["Aaa", "Bbb"]   # ascending key tiebreak
 
 
+def test_bm25_inverted_index_exact_parity_with_rank_bm25_and_cache_invalidation():
+    """Cached inverted index must match rank_bm25.BM25Okapi ranklists identically across
+    negative-IDF majority terms, repeated query tokens, empty docs, identical keys,
+    year-filtered subsets, and mutated paper text."""
+    from rank_bm25 import BM25Okapi
+    from papervault.library.services import bm25_search as mod
+
+    mod._clear_bm25_cache()
+
+    pool = [
+        {"key": "P1", "title": "Solar wind magnetic reconnection", "venue": "ApJ",
+         "abstract": "reconnection current sheet plasma turbulence solar wind",
+         "authors": ["Smith, J."], "year": 2022},
+        {"key": "P2", "title": "Solar wind turbulence spectrum", "venue": "ApJ",
+         "abstract": "solar wind alfven wave cascade solar wind",
+         "authors": ["Doe, A."], "year": 2021},
+        {"key": "P3", "title": "Solar wind shock acceleration", "venue": "JGR",
+         "abstract": "solar wind shock proton acceleration heliopause",
+         "authors": ["Zhang, W."], "year": 2023},
+        {"key": "P4", "title": "Solar wind corona", "venue": "A&A",
+         "abstract": "solar wind corona",
+         "authors": ["Lee, K."], "year": 2020},
+        {"key": "P5", "title": "", "venue": "", "abstract": "", "authors": [], "year": None},
+        {"key": "P6", "title": "Heliopause voyager plasma", "venue": "Nature",
+         "abstract": "heliopause voyager shock plasma",
+         "authors": ["Stone, E."], "year": 2019},
+        {"key": "P7", "title": "Heliopause voyager plasma", "venue": "Nature",
+         "abstract": "heliopause voyager shock plasma",
+         "authors": ["Stone, E."], "year": 2019},
+    ]
+    # Include majority term ("solar wind" in 4/7 docs -> negative raw IDF floored to eps),
+    # repeated tokens ("shock shock"), unknown term, empty term, and tie-breaking pair (P6/P7).
+    terms = [
+        "solar wind reconnection",
+        "shock shock heliopause",
+        "solar",
+        "nonexistenttoken",
+        "---",
+        "heliopause voyager",
+    ]
+
+    def reference(corpus_pool, query_terms):
+        bm25 = BM25Okapi([mod._tokenize(mod._paper_text(p)) for p in corpus_pool])
+        out = []
+        for t in query_terms:
+            toks = mod._tokenize(t)
+            if not toks:
+                out.append([])
+                continue
+            sc = bm25.get_scores(toks)
+            scored = [(sc[i], corpus_pool[i]) for i in range(len(corpus_pool)) if sc[i] > 0]
+            scored.sort(key=lambda sn: (-sn[0], sn[1].get("key") or ""))
+            out.append([n["key"] for _s, n in scored])
+        return out
+
+    # Cold call builds index; warm call reuses cache and returns CURRENT pool dict objects.
+    got1 = bm25_per_term_ranklists(pool, terms)
+    assert [[n["key"] for n in rl] for rl in got1] == reference(pool, terms)
+
+    pool_copy = [{**p, "authors": list(p["authors"])} for p in pool]
+    got2 = bm25_per_term_ranklists(pool_copy, terms)
+    assert [[n["key"] for n in rl] for rl in got2] == reference(pool_copy, terms)
+    assert all(n is pool_copy[pool_copy.index(n)] for rl in got2 for n in rl)
+    assert len(mod._BM25_CACHE) == 1
+
+    # Year-filtered subset evicts the previous snapshot (maxsize=1) and keeps exact parity.
+    sub_pool = [p for p in pool if (p.get("year") or 0) >= 2021]
+    got_sub = bm25_per_term_ranklists(sub_pool, terms)
+    assert [[n["key"] for n in rl] for rl in got_sub] == reference(sub_pool, terms)
+    assert len(mod._BM25_CACHE) == 1
+
+    # Mutating a paper's abstract invalidates the cache immediately without growing retained entries.
+    mutated_pool = [{**p, "authors": list(p["authors"])} for p in pool]
+    mutated_pool[4]["abstract"] = "nonexistenttoken unique marker"
+    got_mut = bm25_per_term_ranklists(mutated_pool, terms)
+    assert [n["key"] for n in got_mut[3]] == ["P5"]
+    assert [[n["key"] for n in rl] for rl in got_mut] == reference(mutated_pool, terms)
+    assert len(mod._BM25_CACHE) == 1
+
+
+def test_bm25_concurrent_cold_misses_singleflight_one_build(monkeypatch):
+    """Simultaneous cold-cache searches on the same corpus must build the index once."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from papervault.library.services import bm25_search as mod
+
+    mod._clear_bm25_cache()
+    pool = [
+        {"key": f"P{i}", "title": f"solar wind magnetic reconnection {i}", "abstract": "plasma"}
+        for i in range(50)
+    ]
+    started = threading.Event()
+    release = threading.Event()
+    build_count = 0
+    orig_build = mod._OkapiInvertedIndex.build
+
+    def slow_build(corpus_pool):
+        nonlocal build_count
+        build_count += 1
+        started.set()
+        release.wait(timeout=5.0)
+        return orig_build(corpus_pool)
+
+    monkeypatch.setattr(mod._OkapiInvertedIndex, "build", classmethod(lambda cls, p: slow_build(p)))
+
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f1 = ex.submit(bm25_per_term_ranklists, pool, ["reconnection"])
+        assert started.wait(timeout=5.0)
+        f2 = ex.submit(bm25_per_term_ranklists, [{**p} for p in pool], ["reconnection"])
+        # Give thread 2 a moment to enter singleflight wait before releasing build 1.
+        threading.Event().wait(0.05)
+        release.set()
+        r1 = f1.result(timeout=5.0)
+        r2 = f2.result(timeout=5.0)
+
+    assert build_count == 1
+    assert [n["key"] for n in r1[0]] == [n["key"] for n in r2[0]]
+    assert len(mod._BM25_CACHE) == 1
+    assert mod._BM25_INFLIGHT == {}
+
+
+def test_bm25_cached_30k_corpus_8_terms_stays_fast():
+    """Warm cached BM25 over 30k papers x 8 terms must stay orders of magnitude faster
+    than uncached 4.8s rebuilds (target < 25ms, CI ceiling 150ms for host variance)."""
+    import time
+    from papervault.library.services import bm25_search as mod
+
+    mod._clear_bm25_cache()
+    vocab = ("solar", "wind", "magnetic", "reconnection", "heliopause", "coronal", "mass",
+             "ejection", "turbulence", "alfven", "wave", "plasma", "shock", "proton")
+    pool = [
+        {
+            "key": f"P{i:05d}",
+            "title": f"{vocab[i % 14]} {vocab[(i * 3) % 14]} dynamics {i}",
+            "venue": "ApJ",
+            "abstract": f"Study of {vocab[(i * 5) % 14]} and {vocab[(i * 7) % 14]} in plasma.",
+            "authors": ["Smith, J."],
+            "year": 2000 + (i % 26),
+        }
+        for i in range(30_000)
+    ]
+    terms = [
+        "solar wind reconnection",
+        "heliopause shock proton",
+        "coronal mass ejection",
+        "alfven wave turbulence",
+        "magnetic plasma dynamics",
+        "proton shock wave",
+        "solar coronal wind",
+        "reconnection turbulence",
+    ]
+    # Warm the cache once.
+    first = bm25_per_term_ranklists(pool, terms)
+    assert all(len(rl) > 0 for rl in first)
+
+    # Simulate fresh paper_to_dict wrappers on next search_papers call (same str refs).
+    pool_next = [{**p, "authors": list(p["authors"])} for p in pool]
+    t0 = time.perf_counter()
+    second = bm25_per_term_ranklists(pool_next, terms)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert [len(rl) for rl in second] == [len(rl) for rl in first]
+    assert elapsed_ms < 150.0, f"cached 30k BM25 took {elapsed_ms:.1f}ms (expected <150ms)"
+
+
 # ───────────────────────── round_robin ─────────────────────────
 
 

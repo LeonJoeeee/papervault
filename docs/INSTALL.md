@@ -185,9 +185,13 @@ are useful for diagnosis or capacity tuning; defaults come from the current runt
 | `KS_STARTUP_AWAIT_SEC` | `3` | Maximum startup wait in seconds; initialization/retries continue in the background after it expires. `0` skips waiting. |
 | `KS_SKIP_EMBED_SELFCHECK` | `0` | `1`, `true` or `yes` bypasses the embedding boot probe; use only for diagnosis or a separately verified stack. |
 | `KS_EMBED_MAX_ASYNC` / `KS_EMBED_GPU_MAX_ASYNC` | `16` / `1` | LightRAG embedding-call queue concurrency versus actual GPU forward-pass concurrency. |
-| `KS_EMBED_BATCH_NUM` / `KS_EMBED_TIMEOUT` | `32` / `120` | LightRAG embedding batch size and per-call embedding timeout in seconds. |
+| `KS_EMBED_BATCH_NUM` / `KS_EMBED_TIMEOUT` | `32` (`2` on CPU) / `120` | LightRAG embedding batch size (defaults to `2` when `BGE_M3_DEVICE=cpu` so background builds yield cleanly) and per-call embedding timeout in seconds. |
 | `KS_EMBED_OFFLOAD` | `1` | Offload embedding to a worker thread; `0` restores blocking inference on the server loop. |
-| `KS_BGE_WORKER_MODE` | `subprocess` | `subprocess` runs local BGE-M3 embedding and reranking in an on-demand worker subprocess so the MCP server never imports PyTorch or holds a CUDA context; `inprocess` restores legacy in-process loading. |
+| `KS_BGE_WORKER_MODE` | `subprocess` | `subprocess` runs local BGE-M3 embedding and reranking in separate on-demand worker subprocesses so the MCP server never imports PyTorch or holds a CUDA context; `inprocess` restores legacy in-process loading. |
+| `KS_BGE_EMBED_BACKEND` | `automodel` | Dense embedding backend: `automodel` (native `transformers.AutoModel` CLS+L2, default) or `flagembedding` (legacy `BGEM3FlagModel` rollback). |
+| `KS_BGE_EMBED_CPU_THREADS` | `6` | PyTorch/OMP/MKL CPU thread cap for the CPU embed worker when `BGE_M3_DEVICE=cpu`. |
+| `KS_BGE_EMBED_IDLE_TIMEOUT` / `KS_BGE_RERANK_IDLE_TIMEOUT` | `KS_BGE_IDLE_TIMEOUT` (`600`) | Independent idle-unload timeouts in seconds for the embed and rerank workers when `KS_BGE_IDLE_UNLOAD=1`. |
+| `KS_BGE_CPU_SLICE_MAX_CHARS` / `KS_BGE_CPU_SLICE_MAX_TEXTS` | `16000` / `16` | Client-side CPU embedding slice limits between `_EMBED_SEM` releases so interactive queries preempt background builds cleanly. |
 | `KS_BGE_WORKER_EMBED_TIMEOUT_S` / `KS_BGE_WORKER_RERANK_TIMEOUT_S` | `180` / `600` | Per-request BGE worker RPC deadlines in seconds (`<= 0` disables); timed-out workers are killed and reaped so subsequent calls recover cleanly. |
 | `KS_BUILD_OFFPEAK_ONLY` | `false` | `true`, `1`, or `yes` pauses background graph builds during configured peak windows; interactive queries are never paused. |
 | `KS_BUILD_PEAK_WINDOWS` / `KS_BUILD_PEAK_DAYS` | `09:00-12:00,14:00-18:00` / `Mon-Fri` | Same-day peak `HH:MM-HH:MM` windows (start inclusive, end exclusive) and weekday names/ranges for off-peak build gating. |
@@ -216,6 +220,8 @@ are useful for diagnosis or capacity tuning; defaults come from the current runt
 | `NEO4J_MAX_CONNECTION_POOL_SIZE` | `100` | Catalog Neo4j reader connection-pool ceiling. |
 | `NEO4J_CONNECTION_TIMEOUT` / `NEO4J_CONNECTION_ACQUISITION_TIMEOUT` / `NEO4J_MAX_TRANSACTION_RETRY_TIME` | `30` each | Neo4j reader connect, pool acquisition and transaction-retry limits in seconds. |
 | `NEO4J_MAX_CONNECTION_LIFETIME` / `NEO4J_LIVENESS_CHECK_TIMEOUT` / `NEO4J_KEEP_ALIVE` | `300` / `300` / `true` | Neo4j reader connection lifetime/liveness thresholds in seconds and TCP keepalive. |
+| `ANNAS_ARCHIVE_BASE_URL` | `https://annas-archive.gl` | Trusted HTTPS mirror override for the Anna's Archive download tier (non-HTTPS/invalid values fall back to default; only point at trusted official mirrors because the host receives `ANNAS_ARCHIVE_API_KEY` via browser cookie and fallback API query). |
+| `POSTGRES_SHM_SIZE` / `POSTGRES_SHARED_BUFFERS` / `POSTGRES_EFFECTIVE_CACHE_SIZE` / `POSTGRES_WORK_MEM` / `POSTGRES_MAINTENANCE_WORK_MEM` / `POSTGRES_MAX_WAL_SIZE` / `POSTGRES_RANDOM_PAGE_COST` | `1g` / `4GB` / `24GB` / `64MB` / `1GB` / `4GB` / `1.1` | Optional `deploy/docker-compose.yml` PostgreSQL memory/planner tuning overrides. |
 | `REQUESTS_CA_BUNDLE` | unset | Custom CA bundle for the bounded OpenAlex downloader; unset uses normal certificate verification. |
 
 `ENTITY_EXTRACTION_USE_JSON` must stay unset/false: domain examples currently support
@@ -287,20 +293,34 @@ outside the lane's unit-test evidence.
 ## BGE worker mode and idle release
 
 By default (`KS_BGE_WORKER_MODE=subprocess`; [ADR-0015](adr/0015-on-demand-bge-worker-subprocess.md)),
-the local BGE-M3 embedder and reranker run inside an on-demand worker subprocess
-so the long-lived `papervault-mcp` server process never imports PyTorch or
-initializes a CUDA context. Set `KS_BGE_WORKER_MODE=inprocess` to restore legacy
-in-process loading.
+the local BGE-M3 embedder and reranker run inside separate on-demand worker
+subprocesses (`embed` and `rerank`) so the long-lived `papervault-mcp` server
+process never imports PyTorch or initializes a CUDA context. Embedding and
+reranking can be placed independently (`BGE_M3_DEVICE=cpu` keeps embedding off
+the GPU during background ingest and `search_papers`, while
+`BGE_RERANKER_DEVICE=cuda:0` keeps `query` reranking fast on GPU; pair with
+`KS_BGE_IDLE_UNLOAD=1` and a short `KS_BGE_RERANK_IDLE_TIMEOUT` so the reranker
+also releases GPU VRAM back to `0 MiB` after queries). Set
+`KS_BGE_WORKER_MODE=inprocess` to restore legacy in-process loading, or
+`KS_BGE_EMBED_BACKEND=flagembedding` as a runtime rollback from the default
+native `transformers.AutoModel` dense embedder. Under PostgreSQL knowledge
+authority ([ADR-0011](adr/0011-catalog-knowledge-publication.md)), changing the
+embedder backend, switching between CPU (`float32`) and CUDA (`float16`), or
+upgrading the embedder implementation changes the immutable embedding contract
+and requires a new generation rebuild (including when rolling back to
+`flagembedding`, whose implementation hash still differs from pre-split code).
 
 Both modes support opt-in idle release via `KS_BGE_IDLE_UNLOAD=1` and
-`KS_BGE_IDLE_TIMEOUT=600`. In `subprocess` mode, idle release terminates the
-worker subprocess cleanly—returning 100% of its PyTorch RAM and CUDA context
-(0 MiB idle VRAM) to the OS—and the next `query` or `search_papers` respawns
-it on demand. Measure GPU memory and the `bge embedder loaded in ...s` /
-`bge reranker loaded in ...s` log entries on the target GPU. To roll back BGE
-idle release, set `KS_BGE_IDLE_UNLOAD=0` and restart papervault under the
-operator's deployment procedure; connected MCP clients must reconnect. These
-BGE settings do not control MinerU.
+`KS_BGE_IDLE_TIMEOUT=600`, with independent per-worker overrides
+`KS_BGE_EMBED_IDLE_TIMEOUT` and `KS_BGE_RERANK_IDLE_TIMEOUT`. In `subprocess`
+mode, idle release terminates each idle worker subprocess cleanly—returning 100%
+of its PyTorch RAM and CUDA context (0 MiB idle VRAM) to the OS—and the next
+`query` or `search_papers` respawns only the worker it needs on demand. Measure
+GPU memory and the `bge embedder loaded in ...s` / `bge reranker loaded in ...s`
+log entries on the target GPU. To roll back BGE idle release, set
+`KS_BGE_IDLE_UNLOAD=0` and restart papervault under the operator's deployment
+procedure; connected MCP clients must reconnect. These BGE settings do not
+control MinerU.
 
 ## Acquisition-v2 format deploys: drain barrier
 

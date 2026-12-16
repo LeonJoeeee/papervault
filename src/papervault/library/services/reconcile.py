@@ -100,6 +100,40 @@ async def _wait_polite_gate(service: str, *, max_wait: float = 15.0) -> bool:
         await asyncio.sleep(min(wait, remaining, 5.0))
 
 
+async def _run_under_write_lock(fn, *args, **kwargs):
+    """Run a blocking catalog mutation+save closure in a worker thread while holding
+    ``lib_write_lock``.
+
+    If the caller is cancelled after the thread write has started, keep holding
+    ``lib_write_lock`` until the running thread finishes so shutdown or peer
+    writers never race ahead of an in-flight mutation/save.
+    """
+    async with concurrency.lib_write_lock:
+        worker = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            while not worker.done():
+                try:
+                    await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    log.exception("reconcile: in-flight catalog write failed during cancellation")
+                    break
+            raise
+
+
+def _log_events(library: Library, events: list[dict]) -> None:
+    if not events:
+        return
+    if hasattr(library, "log_many"):
+        library.log_many(events)
+    else:
+        for event in events:
+            library.log(event)
+
+
 async def _prio_by_pages(library: Library, key: str) -> int:
     """PRIORITY_LOW for a long paper (>90 pages), PRIORITY_NORMAL otherwise.
 
@@ -115,18 +149,23 @@ async def _prio_by_pages(library: Library, key: str) -> int:
     server's 600s timer *while it serves MCP requests*, so a probe spawned
     in-line would block the whole event loop for the full probe duration —
     worst case 30s on a wedged PDF, serially per EXTRACT-routed paper. We run
-    it via ``asyncio.to_thread`` so the loop can interleave request handling;
-    the probe's own subprocess + timeout still bound the actual work.
+    both the disk-stat path check and probe via ``asyncio.to_thread`` so the
+    loop can interleave request handling; the probe's own subprocess + timeout
+    still bound the actual work.
     """
     from ..extract import pdf_probe, _LONG_PAPER_PAGE_THRESHOLD
     long_threshold = _LONG_PAPER_PAGE_THRESHOLD
-    pdf_path = library.pdf_path(key)
-    if not pdf_path.exists():
+
+    def _probe_off_loop() -> int:
+        pdf_path = library.pdf_path(key)
+        if not pdf_path.exists():
+            return concurrency.PRIORITY_NORMAL
+        probe = pdf_probe(str(pdf_path))
+        if probe.n_pages > long_threshold:
+            return concurrency.PRIORITY_LOW
         return concurrency.PRIORITY_NORMAL
-    probe = await asyncio.to_thread(pdf_probe, str(pdf_path))
-    if probe.n_pages > long_threshold:
-        return concurrency.PRIORITY_LOW
-    return concurrency.PRIORITY_NORMAL
+
+    return await asyncio.to_thread(_probe_off_loop)
 
 
 # ── metadata enrichment (root-cause fix for missing venue/volume/pages) ──
@@ -219,6 +258,9 @@ async def _resolve_doi_sweep(library: Library, *, cap: int) -> int:
     now = _dt.datetime.now(_dt.timezone.utc).isoformat()
     resolved = 0
     mutated = 0
+    # Keep set_resolved_doi() on the lock-owning async task because merge_v2
+    # DOI collisions call merge_v2.write_locked(), which checks lib_write_lock.owned()
+    # on the running event loop; shield the trailing off-loop save on cancellation.
     async with concurrency.lib_write_lock:
         for key, (status, doi) in zip(keys, results):
             if status == "transient":
@@ -239,8 +281,21 @@ async def _resolve_doi_sweep(library: Library, *, cap: int) -> int:
             else:  # clean miss / abstain -> stamp so it isn't re-probed
                 p.resolve_attempted_at = now
                 mutated += 1
+            await asyncio.sleep(0)
         if mutated:
-            await asyncio.to_thread(library.save)
+            worker = asyncio.create_task(asyncio.to_thread(library.save))
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                while not worker.done():
+                    try:
+                        await asyncio.shield(worker)
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception:
+                        log.exception("reconcile: in-flight doi-resolve save failed during cancellation")
+                        break
+                raise
     log.info("reconcile: doi-resolve probed %d -> resolved %d", len(cands), resolved)
     return resolved
 
@@ -278,9 +333,10 @@ async def _enrich_sweep(library: Library, *, cap: int) -> int:
         processed_targets = targets
         results = await asyncio.gather(*(_enrich_one(doi) for _, doi in targets))
     now = _dt.datetime.now(_dt.timezone.utc).isoformat()
-    filled = 0
-    mutated = 0
-    async with concurrency.lib_write_lock:
+
+    def _apply_enrich() -> int:
+        filled = 0
+        mutated = 0
         for (key, doi), (status, fields) in zip(processed_targets, results):
             if status == "transient":
                 continue                          # fail-open: do NOT stamp, retry later
@@ -291,7 +347,10 @@ async def _enrich_sweep(library: Library, *, cap: int) -> int:
                     "lookup_doi": doi, "checked_at": now}):
                 filled += 1
         if mutated:
-            await asyncio.to_thread(library.save)
+            library.save()
+        return filled
+
+    filled = await _run_under_write_lock(_apply_enrich)
     log.info("reconcile: enrich probed %d -> filled %d", len(processed_targets), filled)
     return filled
 
@@ -531,9 +590,10 @@ async def _abstract_sweep(library: Library, *, cap: int) -> int:
         processed_keys = [p.key for p in cands]
         results = await asyncio.gather(*(_abstract_probe(library, p) for p in cands))
     now_iso = _dt.datetime.now(_dt.timezone.utc).isoformat()
-    filled = 0
-    mutated = 0
-    async with concurrency.lib_write_lock:
+
+    def _apply_abstract() -> int:
+        filled = 0
+        mutated = 0
         for key, (status, ab) in zip(processed_keys, results):
             if status == "transient":
                 continue
@@ -550,7 +610,10 @@ async def _abstract_sweep(library: Library, *, cap: int) -> int:
                 row.abstract_attempted_at = now_iso
                 mutated += 1
         if mutated:
-            await asyncio.to_thread(library.save)
+            library.save()
+        return filled
+
+    filled = await _run_under_write_lock(_apply_abstract)
     log.info("reconcile: abstract sweep probed %d -> filled %d", len(processed_keys), filled)
     return filled
 
@@ -583,8 +646,8 @@ async def _path_backfill_sweep(library: Library) -> int:
             fixes.extend(batch_fixes)
     if not fixes:
         return 0
-    n = 0
-    async with concurrency.lib_write_lock:
+    def _apply_path_backfill() -> int:
+        n = 0
         for key, fmt in fixes:
             row = library.get(key)
             if row is None:
@@ -596,7 +659,10 @@ async def _path_backfill_sweep(library: Library) -> int:
             setattr(row, field, str(path.relative_to(library.root)))
             n += 1
         if n:
-            await asyncio.to_thread(library.save)
+            library.save()
+        return n
+
+    n = await _run_under_write_lock(_apply_path_backfill)
     log.info("reconcile: path-backfill set %d md/txt path fields", n)
     return n
 
@@ -682,14 +748,16 @@ async def reconcile_once(
         )
         counts["scanned"] += scanned
         counts["terminal"] += terminal
+        batch_error_events: list[dict] = []
         for key in to_dl:
             try:
                 download_queue.add(key, concurrency.PRIORITY_NORMAL)
                 counts["download"] += 1
             except Exception as exc:
                 counts["errors"] += 1
-                library.log({"event": "reconcile_item_error",
-                             "key": key, "error": repr(exc)[:200]})
+                batch_error_events.append({
+                    "event": "reconcile_item_error", "key": key, "error": repr(exc)[:200],
+                })
         for key in to_ex:
             try:
                 prio = await _prio_by_pages(library, key)
@@ -697,14 +765,17 @@ async def reconcile_once(
                 counts["extract"] += 1
             except Exception as exc:
                 counts["errors"] += 1
-                library.log({"event": "reconcile_item_error",
-                             "key": key, "error": repr(exc)[:200]})
+                batch_error_events.append({
+                    "event": "reconcile_item_error", "key": key, "error": repr(exc)[:200],
+                })
         if batch_deferred:
             deferred_extract.extend(batch_deferred)
             counts["extract_deferred"] += len(batch_deferred)
         for key, err in item_errors:
             counts["errors"] += 1
-            library.log({"event": "reconcile_item_error", "key": key, "error": err})
+            batch_error_events.append({"event": "reconcile_item_error", "key": key, "error": err})
+        if batch_error_events:
+            await asyncio.to_thread(_log_events, library, batch_error_events)
 
     # Issue #43 recovery probe: while papers are transport-deferred, still promote
     # a small bounded canary slice each sweep. If the backend has recovered, a
@@ -775,7 +846,7 @@ async def reconcile_once(
     except Exception:
         log.exception("reconcile path-backfill pass failed; continuing")
 
-    library.log({"event": "reconcile_once_done", **counts})
+    await asyncio.to_thread(library.log, {"event": "reconcile_once_done", **counts})
     log.info(
         "reconcile: scanned %d → download %d, extract %d "
         "(deferred %d, canary %d), terminal %d, errors %d",

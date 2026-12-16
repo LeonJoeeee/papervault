@@ -628,3 +628,191 @@ async def test_abstract_sweep_candidate_selection_off_loop_and_stops_at_cap(tmp_
         assert all(tid != loop_tid for tid in stat_threads)
     finally:
         lib.close()
+
+
+@pytest.mark.asyncio
+async def test_enrich_sweep_runs_mutations_off_loop_and_shields_write_lock_on_cancel(tmp_path, monkeypatch):
+    """_enrich_sweep must run library.enrich() + library.save() off the event loop and keep
+    lib_write_lock held until the in-flight thread finishes if cancelled."""
+    lib = Library(tmp_path)
+    try:
+        for i in range(3):
+            lib.upsert({
+                "title": f"Enrich off-loop regression paper number {i:02d}",
+                "authors": [f"Author{i}"],
+                "year": 2024,
+                "doi": f"10.1/enrich-offloop-{i}",
+            })
+        lib.save()
+
+        loop_tid = threading.get_ident()
+        enrich_tids: list[int] = []
+        save_tids: list[int] = []
+        entered = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        orig_enrich = lib.enrich
+        orig_save = lib.save
+
+        def spy_enrich(*args, **kwargs):
+            enrich_tids.append(threading.get_ident())
+            if len(enrich_tids) == 1:
+                entered.set()
+                assert release.wait(5.0)
+            return orig_enrich(*args, **kwargs)
+
+        def spy_save(*args, **kwargs):
+            save_tids.append(threading.get_ident())
+            res = orig_save(*args, **kwargs)
+            finished.set()
+            return res
+
+        monkeypatch.setattr(lib, "enrich", spy_enrich)
+        monkeypatch.setattr(lib, "save", spy_save)
+        monkeypatch.setattr(
+            fetch,
+            "crossref_enrich_lookup",
+            lambda doi: ("ok", {"venue": "ApJ", "volume": "999", "pages": "1-10"}),
+        )
+        monkeypatch.setattr(reconcile.concurrency, "lib_write_lock", asyncio.Lock())
+        monkeypatch.setattr(reconcile, "_enrich_sem", asyncio.Semaphore(2))
+
+        task = asyncio.create_task(reconcile._enrich_sweep(lib, cap=10))
+        assert await asyncio.to_thread(entered.wait, 5.0)
+
+        # Cancel mid-enrich: lib_write_lock MUST stay held until the thread completes!
+        task.cancel()
+        await asyncio.sleep(0.02)
+        assert reconcile.concurrency.lib_write_lock.locked() is True
+        assert not task.done()
+
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5.0)
+
+        assert finished.is_set()
+        assert reconcile.concurrency.lib_write_lock.locked() is False
+        assert len(enrich_tids) == 3
+        assert len(save_tids) == 1
+        assert all(tid != loop_tid for tid in enrich_tids)
+        assert all(tid != loop_tid for tid in save_tids)
+    finally:
+        lib.close()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_path_backfill_prio_and_log_run_off_loop_and_resolve_keeps_merge_v2_lock(
+    tmp_path, monkeypatch, caplog,
+):
+    """_path_backfill_sweep, _prio_by_pages, and reconcile_once logging run off-loop;
+    _resolve_doi_sweep preserves merge_v2.write_locked() ownership on DOI collisions;
+    and _run_under_write_lock logs worker persistence errors if cancelled."""
+    import logging
+
+    monkeypatch.setenv("PAPERVAULT_MERGE_V2", "1")
+    lib = Library(tmp_path)
+    try:
+        holder, _ = lib.upsert({
+            "title": "Existing canonical paper holding target DOI",
+            "authors": ["Smith, J."],
+            "year": 2024,
+            "doi": "10.1/merge-v2-collision",
+            "abstract": "Existing canonical paper abstract for merge-v2 collision test.",
+        })
+        stub, _ = lib.upsert({
+            "title": "No-DOI stub resolving to existing canonical DOI",
+            "authors": ["Smith, J."],
+            "year": 2024,
+            "abstract": "Stub abstract describing solar wind magnetic reconnection.",
+        })
+        p2, _ = lib.upsert({
+            "title": "Reconcile path backfill off-loop paper example",
+            "authors": ["Doe, A."],
+            "year": 2024,
+            "doi": "10.1/path-offloop",
+            "abstract": "Substantive abstract describing heliospheric shock acceleration.",
+        })
+        (lib.md_dir / f"{p2.key}.md").write_text("# Full text\n", encoding="utf-8")
+        (lib.pdfs_dir / f"{p2.key}.pdf").write_bytes(b"%PDF-1.4 dummy")
+        lib.save()
+
+        loop_tid = threading.get_ident()
+        tids: dict[str, list[int]] = {"md_path": [], "pdf_path": []}
+
+        orig_md_path = lib.md_path
+        orig_pdf_path = lib.pdf_path
+
+        def spy_md_path(*a, **kw):
+            tids["md_path"].append(threading.get_ident())
+            return orig_md_path(*a, **kw)
+
+        def spy_pdf_path(*a, **kw):
+            tids["pdf_path"].append(threading.get_ident())
+            return orig_pdf_path(*a, **kw)
+
+        monkeypatch.setattr(lib, "md_path", spy_md_path)
+        monkeypatch.setattr(lib, "pdf_path", spy_pdf_path)
+        monkeypatch.setattr(reconcile.concurrency, "lib_write_lock", concurrency.LibraryWriteLock())
+        monkeypatch.setattr(
+            reconcile,
+            "_resolve_one",
+            lambda *a, **kw: asyncio.sleep(0, result=("ok", holder.doi)),
+        )
+
+        # Merge-v2 DOI collision must NOT raise RuntimeError from merge_v2.write_locked().
+        resolved = await reconcile._resolve_doi_sweep(lib, cap=5)
+        assert resolved in (0, 1)
+        assert lib.get(stub.key) is not None
+
+        tids["md_path"].clear()
+        tids["pdf_path"].clear()
+        assert await reconcile._path_backfill_sweep(lib) == 1
+
+        from papervault.library import extract as extract_mod
+        monkeypatch.setattr(extract_mod, "pdf_probe", lambda p: extract_mod.PDFProbe(False, 10, "ok"))
+        assert await reconcile._prio_by_pages(lib, p2.key) == reconcile.concurrency.PRIORITY_NORMAL
+
+        # Verify reconcile_once itself logs reconcile_once_done off the event loop.
+        class _DummyQueue:
+            def add(self, key, priority=0):
+                pass
+
+        done_log_tids: list[int] = []
+        orig_log_for_done = lib.log
+
+        def spy_done_log(event, *a, **kw):
+            if isinstance(event, dict) and event.get("event") == "reconcile_once_done":
+                done_log_tids.append(threading.get_ident())
+            return orig_log_for_done(event, *a, **kw)
+
+        monkeypatch.setattr(lib, "log", spy_done_log)
+        monkeypatch.setattr(reconcile, "_enrich_sweep", lambda *a, **kw: asyncio.sleep(0, result=0))
+        monkeypatch.setattr(reconcile, "_abstract_sweep", lambda *a, **kw: asyncio.sleep(0, result=0))
+        monkeypatch.setattr(reconcile, "_path_backfill_sweep", lambda *a, **kw: asyncio.sleep(0, result=0))
+        await reconcile.reconcile_once(lib, _DummyQueue(), _DummyQueue())
+
+        assert tids["md_path"] and all(t != loop_tid for t in tids["md_path"])
+        assert tids["pdf_path"] and all(t != loop_tid for t in tids["pdf_path"])
+        assert done_log_tids and all(t != loop_tid for t in done_log_tids)
+
+        # Verify _run_under_write_lock logs (does not silently swallow) write errors during cancellation.
+        entered = threading.Event()
+        release = threading.Event()
+
+        def failing_write():
+            entered.set()
+            assert release.wait(5.0)
+            raise OSError("simulated persistence failure during cancel")
+
+        with caplog.at_level(logging.ERROR, logger="papervault.library.reconcile"):
+            t = asyncio.create_task(reconcile._run_under_write_lock(failing_write))
+            assert await asyncio.to_thread(entered.wait, 5.0)
+            t.cancel()
+            await asyncio.sleep(0.02)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(t, timeout=5.0)
+        assert "simulated persistence failure during cancel" in caplog.text
+    finally:
+        lib.close()

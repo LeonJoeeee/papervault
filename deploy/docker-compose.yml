@@ -23,6 +23,21 @@ services:
   postgres:
     image: pgvector/pgvector:pg16
     container_name: ks-postgres
+    shm_size: ${POSTGRES_SHM_SIZE:-1g}
+    command:
+      - postgres
+      - -c
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-4GB}
+      - -c
+      - effective_cache_size=${POSTGRES_EFFECTIVE_CACHE_SIZE:-24GB}
+      - -c
+      - work_mem=${POSTGRES_WORK_MEM:-64MB}
+      - -c
+      - maintenance_work_mem=${POSTGRES_MAINTENANCE_WORK_MEM:-1GB}
+      - -c
+      - max_wal_size=${POSTGRES_MAX_WAL_SIZE:-4GB}
+      - -c
+      - random_page_cost=${POSTGRES_RANDOM_PAGE_COST:-1.1}
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-papervault}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}

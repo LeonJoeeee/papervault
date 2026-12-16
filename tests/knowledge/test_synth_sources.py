@@ -114,3 +114,75 @@ def test_build_prompt_truncates_single_oversized_chunk_to_token_ceiling(monkeypa
     assert "[truncated]" in prompt
     assert synth._count_prompt_tokens(prompt) <= limit
     assert "truncated lead chunk" in caplog.text.lower()
+
+
+def test_build_prompt_skips_tokenizer_below_utf8_byte_bound_and_trims_cjk(monkeypatch):
+    from papervault.knowledge.query import synth
+
+    calls = []
+    orig_count = synth._count_prompt_tokens
+
+    def spy_count(text: str) -> int:
+        calls.append(len(text))
+        return orig_count(text)
+
+    monkeypatch.setattr(synth, "_count_prompt_tokens", spy_count)
+
+    # Normal prompt well below UTF-8 byte ceiling must skip tokenization completely.
+    monkeypatch.setattr(synth, "_SYNTH_MAX_PROMPT_TOKENS", 10_000)
+    short_prompt = _build_prompt(
+        {"chunks": [{"file_path": "paper/Short1", "content": "Solar wind turbulence " * 200}]},
+        "Summarize.",
+    )
+    assert "Short1" in short_prompt
+    assert calls == []
+
+    # CJK prompt whose character count is <= max_tokens while its UTF-8 byte and actual
+    # token counts exceed max_tokens MUST still trigger exact token trimming (a broken
+    # char-count guard len(prompt) > max_tokens would silently skip tokenization!).
+    cjk_data = {
+        "chunks": [
+            {"file_path": "paper/CjkKeep", "content": "磁重联观测。"},
+            {"file_path": "paper/CjkDrop", "content": "日冕抛射耀斑磁重联湍流耗散激波加速" * 200},
+        ],
+    }
+    monkeypatch.setattr(synth, "_SYNTH_MAX_PROMPT_TOKENS", 0)
+    untrimmed = _build_prompt(cjk_data, "总结。")
+    untrimmed_tokens = orig_count(untrimmed)
+    cjk_limit = len(untrimmed) + 5
+    assert len(untrimmed) <= cjk_limit < untrimmed_tokens <= len(untrimmed.encode("utf-8"))
+
+    calls.clear()
+    monkeypatch.setattr(synth, "_SYNTH_MAX_PROMPT_TOKENS", cjk_limit)
+    cjk_prompt = _build_prompt(cjk_data, "总结。")
+    assert calls, "CJK prompt over UTF-8 byte ceiling must invoke exact tokenizer"
+    assert "CjkKeep" in cjk_prompt
+    assert "CjkDrop" not in cjk_prompt
+    assert orig_count(cjk_prompt) <= cjk_limit
+
+
+@pytest.mark.asyncio
+async def test_synth_answer_builds_prompt_off_event_loop_thread(monkeypatch):
+    import threading
+    from papervault.knowledge.query import synth
+
+    loop_tid = threading.get_ident()
+    build_tids: list[int] = []
+    orig_build = synth._build_prompt_with_chunks
+
+    def spy_build(*args, **kwargs):
+        build_tids.append(threading.get_ident())
+        return orig_build(*args, **kwargs)
+
+    async def fake_mimo(prompt, **kwargs):
+        return "Grounded answer [Keep1]."
+
+    monkeypatch.setattr(synth, "_build_prompt_with_chunks", spy_build)
+    monkeypatch.setattr(synth, "mimo_complete", fake_mimo)
+
+    out = await synth.synth_answer(
+        {"chunks": [{"file_path": "paper/Keep1", "content": "Observed solar wind proton heating."}]},
+        "Explain heating.",
+    )
+    assert out == "Grounded answer [Keep1]."
+    assert build_tids and build_tids[0] != loop_tid

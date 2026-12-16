@@ -101,6 +101,8 @@ def test_paper_library_client_reads_pg_directly_when_authoritative(tmp_path, mon
     class FakeConn:
         def execute(self, stmt, params=None):
             text = str(stmt)
+            if "max_audit_id" in text:
+                return FakeResult(row={"max_audit_id": None})
             if "COUNT(*)" in text:
                 revs = [r["revision"] for r in state["rows"]]
                 return FakeResult(row={"sum_rev": sum(revs), "max_rev": max(revs, default=0), "cnt": len(revs)})
@@ -130,6 +132,88 @@ def test_paper_library_client_reads_pg_directly_when_authoritative(tmp_path, mon
     third = client.load_vault_index(tmp_path)
     assert set(third) == {"P1", "P2"}
     assert state["full_scans"] == 2
+
+
+def test_pg_catalog_stamp_prefers_audit_pk_and_avoids_records_count_scan(tmp_path, monkeypatch):
+    import psycopg
+
+    monkeypatch.setenv("PAPERVAULT_CATALOG_AUTHORITY", "postgres")
+    monkeypatch.setenv("PAPERVAULT_CATALOG_DSN", "postgresql://unused/catalog")
+    monkeypatch.setenv("PAPERVAULT_CATALOG_SCHEMA", "catalog")
+    monkeypatch.setattr(client, "DEFAULT_VAULT", tmp_path)
+    client._load_pg_vault_index.cache_clear()
+
+    state = {
+        "audit_id": 100,
+        "audit_missing": False,
+        "count_scans": 0,
+        "full_scans": 0,
+        "rows": [
+            {"key": "P1", "revision": 1, "payload": {"key": "P1", "title": "Paper 1", "authors": ["A. B."]}},
+        ],
+    }
+
+    class FakeResult:
+        def __init__(self, row=None, rows=None):
+            self._row = row
+            self._rows = rows
+
+        def fetchone(self):
+            return self._row
+
+        def fetchall(self):
+            return self._rows
+
+    class FakeConn:
+        def execute(self, stmt, params=None):
+            text = str(stmt)
+            if "max_audit_id" in text:
+                if state["audit_missing"]:
+                    raise psycopg.errors.UndefinedTable('relation "catalog.audit" does not exist')
+                return FakeResult(row={"max_audit_id": state["audit_id"]})
+            if "COUNT(*)" in text:
+                state["count_scans"] += 1
+                revs = [r["revision"] for r in state["rows"]]
+                return FakeResult(row={"sum_rev": sum(revs), "max_rev": max(revs, default=0), "cnt": len(revs)})
+            state["full_scans"] += 1
+            return FakeResult(rows=list(state["rows"]))
+
+    @contextmanager
+    def fake_pg_conn(dsn):
+        yield FakeConn()
+
+    monkeypatch.setattr(client, "_pg_connection", fake_pg_conn)
+
+    # Populated catalog.audit uses O(1) MAX(id) with ZERO COUNT(*) full scans on catalog.records.
+    first = client.load_vault_index(tmp_path)
+    assert set(first) == {"P1"}
+    assert state["count_scans"] == 0
+    assert state["full_scans"] == 1
+    assert client.catalog_state_token(tmp_path)[:5] == ("pg", "catalog", -1, 100, 0)
+    assert state["count_scans"] == 0
+
+    # Unchanged audit_id hits cache cleanly.
+    second = client.load_vault_index(tmp_path)
+    assert set(second) == {"P1"}
+    assert state["count_scans"] == 0
+    assert state["full_scans"] == 1
+
+    # Advancing audit_id invalidates the cache immediately without scanning catalog.records.
+    state["audit_id"] = 101
+    state["rows"].append(
+        {"key": "P2", "revision": 1, "payload": {"key": "P2", "title": "Paper 2", "authors": ["C. D."]}}
+    )
+    third = client.load_vault_index(tmp_path)
+    assert set(third) == {"P1", "P2"}
+    assert state["count_scans"] == 0
+    assert state["full_scans"] == 2
+
+    # Missing audit table degrades cleanly to the legacy records aggregate stamp.
+    state["audit_missing"] = True
+    fourth = client.load_vault_index(tmp_path)
+    assert set(fourth) == {"P1", "P2"}
+    assert state["count_scans"] == 1
+    assert state["full_scans"] == 3
 
 
 @pytest.mark.asyncio

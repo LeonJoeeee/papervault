@@ -828,7 +828,7 @@ async def extract_md(paper: Paper, library: Library, *,
                 library.log({"event": "extract_md_identity_reject", "key": paper.key,
                              "reason": identity_reason, "source_sha256": digest,
                              "output_sha256": output_hash, "retained_output": str(retained.relative_to(library.root))})
-                library.save(force=True, durable=True)
+                library.save(force=True, force_bib=False, durable=True)
 
             await _run_under_write_lock(_persist_identity_reject)
             _p("extract: OCR identity unverified — quarantined")
@@ -884,7 +884,7 @@ async def extract_md(paper: Paper, library: Library, *,
             paper.verification_deferred_to_ocr = False
             library.log({"event": "extract_md_identity_verified", "key": paper.key,
                          "source_sha256": digest, "reason": identity_reason})
-            library.save(force=True, durable=True)
+            library.save(force=True, force_bib=False, durable=True)
 
     await _run_under_write_lock(_persist_completion)
     # Issue #43: a successful extraction proves the backend is producing output —

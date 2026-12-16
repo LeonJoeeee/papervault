@@ -309,3 +309,41 @@ def test_stop_cancels_workers_clean(lib_four_papers, monkeypatch):
 
     n = asyncio.run(run())
     assert n == 0
+
+
+def test_extract_queue_drain_flush_respects_bib_interval(lib_four_papers, monkeypatch):
+    """Queue drain forces authoritative catalog/index save without rewriting library.bib
+    inside the BibTeX interval, and flush_if_dirty() catches up once the interval elapses."""
+    lib, key_a, *_ = lib_four_papers
+    lib._bib_min_interval = 60.0
+    lib.save(force=True)
+    bib_calls = 0
+    orig_save_bib = lib._save_bib
+
+    def spy_save_bib():
+        nonlocal bib_calls
+        bib_calls += 1
+        return orig_save_bib()
+
+    async def fake_md(paper, library):
+        paper.title = "Updated title after extraction"
+        return None
+
+    monkeypatch.setattr(lib, "_save_bib", spy_save_bib)
+    monkeypatch.setattr(eq_mod, "extract_md", fake_md)
+
+    async def run():
+        q = ExtractQueue(lib, num_workers=0)
+        await q._process_one(key_a)
+
+    asyncio.run(run())
+    assert bib_calls == 0
+    assert lib._index_dirty is False
+    assert lib._bib_dirty is True
+
+    # Once the BibTeX interval elapses, the periodic dirty flusher writes library.bib.
+    lib._last_bib_save -= 61.0
+    assert lib.flush_if_dirty() is True
+    assert bib_calls == 1
+    assert lib._bib_dirty is False
+    assert "Updated title after extraction" in lib.bib_path.read_text(encoding="utf-8")
